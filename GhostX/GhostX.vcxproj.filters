@@ -247,7 +247,7 @@
     <None Include="shaders\SMAA.hlsl">
       <Filter>Shaders</Filter>
     </None>
-    <None Include="GhostSMAA.hlsl">
+    <None Include="shaders\GhostSMAA.hlsl">
       <Filter>Shaders</Filter>
     </None>
   </ItemGroup>

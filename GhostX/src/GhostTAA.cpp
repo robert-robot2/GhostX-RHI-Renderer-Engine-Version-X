@@ -233,7 +233,7 @@ GhostResult GhostTAA_Init(IGhostRHI* rhi, GhostTAA& t)
     d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     d.NumRenderTargets = 2;
     d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    d.RTVFormats[1] = GHOST_HDR_FORMAT;                 // was R8G8B8A8_UNORM: the destination is now the HDR target
+    d.RTVFormats[1] = GHOST_DATA_FORMAT;
     /*
     d.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
     */
@@ -320,7 +320,7 @@ GhostResult GhostTAA_Ensure(IGhostRHI* rhi, GhostTAA& t, int id, unsigned int w,
     rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     */
-    rd.Format = GHOST_HDR_FORMAT;                         // scene colour: matches the scene PSOs
+    rd.Format = GHOST_DATA_FORMAT;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
@@ -331,6 +331,8 @@ GhostResult GhostTAA_Ensure(IGhostRHI* rhi, GhostTAA& t, int id, unsigned int w,
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&h0)))) return GHOST_FAIL;
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&h1)))) return GHOST_FAIL;
+
+    //GHOST_DATA_FORMAT;
     /*
     rd.Format = DXGI_FORMAT_R24G8_TYPELESS;
     */
@@ -366,7 +368,7 @@ GhostResult GhostTAA_Ensure(IGhostRHI* rhi, GhostTAA& t, int id, unsigned int w,
     for (int s = 0; s < 2; s++)
     {
         const unsigned int b = (unsigned int)id * 6 + (unsigned int)s * 3;
-        sv.Format = GHOST_HDR_FORMAT;                   // was DXGI_FORMAT_R8G8B8A8_UNORM
+        sv.Format = GHOST_DATA_FORMAT;                  // was DXGI_FORMAT_R8G8B8A8_UNORM
         dev->CreateShaderResourceView(sc.Get(), &sv, HandleAt(t.srvHeap.Get(), b + 0, t.srvInc));
         sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         dev->CreateShaderResourceView(histRes[s], &sv, HandleAt(t.srvHeap.Get(), b + 1, t.srvInc));

@@ -2,8 +2,11 @@
 #pragma once
 #include "GhostPipeline.h"
 #include "IGhostRHI.h"
-
+/*
 constexpr DXGI_FORMAT GHOST_MSAA_COLOR_FORMAT = GHOST_HDR_FORMAT;                 // was R8G8B8A8_UNORM
+*/
+#define GHOST_MSAA_COLOR_FORMAT GHOST_HDR_FORMAT
+
 /*
 constexpr DXGI_FORMAT GHOST_MSAA_COLOR_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;       // matches the swap chain + offscreen targets
 */

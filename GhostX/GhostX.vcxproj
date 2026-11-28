@@ -254,10 +254,12 @@ xcopy /Y /E /I "$(ProjectDir)shaders" "$(SolutionDir)GhostShell\bin\x64\Release\
     </None>
   </ItemGroup>
   <ItemGroup>
-    <None Include="GhostSMAA.hlsl">
+    <None Include="shaders\SMAA.hlsl">
       <FileType>Document</FileType>
     </None>
-    <None Include="shaders\SMAA.hlsl">
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="shaders\GhostSMAA.hlsl">
       <FileType>Document</FileType>
     </None>
   </ItemGroup>

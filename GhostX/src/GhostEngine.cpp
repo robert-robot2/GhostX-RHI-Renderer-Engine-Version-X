@@ -42,6 +42,8 @@
 #include <cctype>
 #include <functional>
 
+static_assert(sizeof(GhostVolumeInfo::p) == sizeof(GhostVolume::p), "GhostVolumeInfo::p must match GHOST_VOL_PARAMS (also update the C# struct)");
+
 // ---- Engine state ----
 static IGhostRHI* g_rhi = nullptr;
 static GhostPipeline* g_pipeline = nullptr;
@@ -195,6 +197,11 @@ struct SkinInst
 static std::map<int, SkinInst> g_skinInst;       // key = object id
 static bool g_skinSlotUsed[GHOST_MAX_SKINS] = {};
 static std::vector<float> g_boneScratch;
+
+static int g_colorModeWanted = 0;     // 0 SDR, 1 HDR10, 2 scRGB (set before Init)
+static int g_scenePrecise = 0;        // 1 = RGBA16F scene even in SDR
+
+
 
 static void FreeSkinInstance(int objectId)
 {
@@ -480,6 +487,25 @@ void GhostEngine_SetClearColor(float r, float g, float b)
 
 static int ParticleAllocId() { return g_scene.nextId++; }
 
+static bool SceneFormatOk(ID3D12Device* d, DXGI_FORMAT f)
+{
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT s = {};
+    s.Format = f;
+    if (FAILED(d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &s, sizeof s))) return false;
+    const D3D12_FORMAT_SUPPORT1 need = D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE |
+        D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
+    return (s.Support1 & need) == need;
+}
+
+static void ResolveSceneFormat()          // after RHI Init, before GhostPipelineCreate: every PSO bakes the format in
+{
+    GhostFormats& f = GhostFmt();
+    const bool precise = g_scenePrecise != 0 || f.mode != GhostColorMode::SDR;   // HDR always uses 16-bit float
+    DXGI_FORMAT want = precise ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R11G11B10_FLOAT;
+    if (!SceneFormatOk(g_rhi->GetDevice(), want)) want = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    f.scene = want;
+}
+
 
 int GhostEngine_Init(HWND hwnd, unsigned int width, unsigned int height)
 {
@@ -487,7 +513,9 @@ int GhostEngine_Init(HWND hwnd, unsigned int width, unsigned int height)
     GhostParticles_Bind(&g_scene.particles); GhostParticles_SetIdAllocator(ParticleAllocId);
     g_rhi = CreateRHI(RHIType::DX12);
     if (!g_rhi) return -1;
+    GhostFmt().requested = (GhostColorMode)g_colorModeWanted;
     if (g_rhi->Init(hwnd, width, height) != GHOST_OK) return -1;
+    ResolveSceneFormat();                                   // NEW
 
     GhostPipelineDesc pd = {};
     pd.width = width;
@@ -2479,8 +2507,8 @@ static void OverlaySpotCone(const GhostLight& l)
 }
 
 // ---- Utility volumes: box / sphere wireframes ----
-static const float kVolColor[GHOST_VOL_COUNT][3] = { { 0.35f, 0.85f, 1.00f },{ 0.75f, 0.60f, 1.00f },{ 1.00f, 0.55f, 0.75f } };
-static const char* kVolLabel[GHOST_VOL_COUNT] = { "Reflection Capture", "Fog Volume", "Post Process Volume" };
+static const float kVolColor[GHOST_VOL_COUNT][3] = { { 0.35f, 0.85f, 1.00f },{ 0.75f, 0.60f, 1.00f },{ 1.00f, 0.55f, 0.75f },{ 1.00f, 0.85f, 0.35f } };
+static const char* kVolLabel[GHOST_VOL_COUNT] = { "Reflection Capture", "Fog Volume", "Post Process Volume", "Overlay Filter FX" };
 
 static void OverlayVolumeShape(const GhostVolume& v, const GhostMat4& M, float inset, const float* col, float width, bool depth)
 {
@@ -2514,7 +2542,8 @@ static void OverlayVolumes()
 {
     for (const GhostVolume& v : g_scene.volumes)
     {
-        const bool sel = IsSelected(v.id), hot = (v.id == g_hoverId);
+        if (v.type == GHOST_VOL_OVERLAY && (int)(v.p[OFX_SCOPE] + 0.5f) != 4) continue;   // NEW: icon only
+        const bool sel = IsSelected(v.id), hot = (v.id == g_hoverId);        
         const float* b = kVolColor[v.type];
         const float alpha = !v.enabled ? 0.15f : (sel ? 0.95f : (hot ? 0.8f : 0.40f));
         const float col[4] = { b[0], b[1], b[2], alpha };
@@ -3464,6 +3493,120 @@ static GhostPostSettings EffectivePost(const GhostVec3& eye)
     return s;
 }
 
+
+
+// ============================================================
+//  Overlay Filter FX: one job per active overlay that applies to this viewport (lowest Priority first, the last one is on top)
+// ============================================================
+static int BuildOverlayJobs(int vp, const GhostVec3& eye, const GhostVec3& fwd, const GhostVec3& right,
+    const GhostMat4& view, const GhostMat4& proj, const GhostMat4& projClean,
+    unsigned int rw, unsigned int rh, GhostFxJob* out)
+{
+    const int thisCam = (vp == 0) ? g_scene.activeCameraId : g_vp[vp].cameraId;
+
+    static std::vector<const GhostVolume*> items;
+    items.clear();
+    for (const GhostVolume& v : g_scene.volumes)
+    {
+        if (v.type != GHOST_VOL_OVERLAY || !v.enabled) continue;
+        if (((int)(v.p[OFX_MASK] + 0.5f)) == 0 || v.p[OFX_WEIGHT] <= 0.001f) continue;
+        const int scope = (int)(v.p[OFX_SCOPE] + 0.5f), target = (int)(v.p[OFX_TARGET] + 0.5f);
+        if (scope == 4) continue;                                                       // Volume scope: reserved for a later phase
+        if (scope == 1 && (target ? target : g_scene.activeCameraId) != thisCam) continue;
+        if (scope == 2 && !FindObject(target)) continue;
+        items.push_back(&v);
+    }
+    if (items.empty()) return 0;
+    std::stable_sort(items.begin(), items.end(), [](const GhostVolume* a, const GhostVolume* b) { return a->priority < b->priority; });
+
+    // Camera Sun Glare: the first Directional Light that is on (a Sun / Moon light fades with the Sky Sphere)
+    float sunU = 0.5f, sunV = 0.5f, sunVis = 0.0f, sunCol[3] = { 1, 1, 1 };
+    for (const GhostLight& l : g_scene.lights)
+    {
+        if (l.type != GhostLightType::Directional || l.celestialFade <= 0.002f || l.intensity <= 0.0f) continue;
+        const GhostVec3 toLight = LightForward(l).Normalize() * -1.0f;
+        const GhostVec3 vv = XformPoint(view, toLight, 0.0f);
+        if (vv.z < 0.05f) continue;                                                     // behind the camera
+        sunU = (projClean.m[0][0] * vv.x / vv.z) * 0.5f + 0.5f;
+        sunV = 0.5f - (projClean.m[1][1] * vv.y / vv.z) * 0.5f;
+        const float ox = fmaxf(fabsf(sunU - 0.5f) - 0.5f, 0.0f), oy = fmaxf(fabsf(sunV - 0.5f) - 0.5f, 0.0f);
+        sunVis = (1.0f - fminf(fmaxf(ox, oy) / 0.5f, 1.0f)) * l.celestialFade;          // fades out as the sun leaves the screen
+        sunCol[0] = l.color[0]; sunCol[1] = l.color[1]; sunCol[2] = l.color[2];
+        break;
+    }
+
+    // view space -> world space (the camera axes are the columns)
+    const GhostVec3 up = fwd.Cross(right);
+    GhostMat4 vw = GhostMat4::Identity();
+    vw.m[0][0] = right.x; vw.m[1][0] = right.y; vw.m[2][0] = right.z;
+    vw.m[0][1] = up.x;    vw.m[1][1] = up.y;    vw.m[2][1] = up.z;
+    vw.m[0][2] = fwd.x;   vw.m[1][2] = fwd.y;   vw.m[2][2] = fwd.z;
+    vw.m[0][3] = eye.x;   vw.m[1][3] = eye.y;   vw.m[2][3] = eye.z;
+
+    int n = 0;
+    for (const GhostVolume* v : items)
+    {
+        if (n >= (int)GHOST_FX_MAX_PASSES) break;
+        const int scope = (int)(v->p[OFX_SCOPE] + 0.5f), target = (int)(v->p[OFX_TARGET] + 0.5f);
+
+        GhostMat4 toLocal = vw;
+        GhostVec3 ctr(0, 0, 0), half(1, 1, 1);
+        float mode = 0.0f;
+        if (scope == 2)                                                                 // Object: its oriented local bounds
+        {
+            const GhostObject* o = FindObject(target);
+            if (!o) continue;
+            const GhostVec3 mn = GhostObject_Min(*o), mx = GhostObject_Max(*o);
+            ctr = GhostVec3((mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f, (mn.z + mx.z) * 0.5f);
+            half = GhostVec3(fmaxf(fabsf(mx.x - mn.x) * 0.5f * 1.03f, 0.01f), fmaxf(fabsf(mx.y - mn.y) * 0.5f * 1.03f, 0.01f), fmaxf(fabsf(mx.z - mn.z) * 0.5f * 1.03f, 0.01f));
+            toLocal = ObjectInverse(*o) * vw;
+            mode = 1.0f;
+        }
+        else if (scope == 3)                                                            // Landscape: world box of one Tile Map, or of all of them
+        {
+            GhostVec3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
+            bool any = false;
+            for (const GhostObject& o : g_scene.objects)
+            {
+                if (!o.tileMap.enabled || (target && o.id != target)) continue;
+                GhostVec3 a, b;
+                TileWorldBox(o, a, b);
+                lo = GhostVec3(fminf(lo.x, a.x), fminf(lo.y, a.y), fminf(lo.z, a.z));
+                hi = GhostVec3(fmaxf(hi.x, b.x), fmaxf(hi.y, b.y), fmaxf(hi.z, b.z));
+                any = true;
+            }
+            if (!any) continue;
+            ctr = GhostVec3((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f);
+            half = GhostVec3((hi.x - lo.x) * 0.5f + 0.3f, (hi.y - lo.y) * 0.5f + 0.3f, (hi.z - lo.z) * 0.5f + 0.3f);   // padding: terrain is thin
+            mode = 1.0f;
+        }
+
+        GhostFxJob& j = out[n];
+        memset(&j, 0, sizeof j);
+        GhostFxCB& c = j.cb;
+        c.cam[0] = proj.m[0][0]; c.cam[1] = proj.m[1][1]; c.cam[2] = proj.m[0][2]; c.cam[3] = proj.m[1][2];   // jittered: matches the depth buffer
+        c.cam2[0] = proj.m[2][2]; c.cam2[1] = proj.m[2][3]; c.cam2[2] = (float)rw; c.cam2[3] = (float)rh;
+        c.misc[0] = g_timeSec; c.misc[2] = (float)rw / (float)rh;
+        for (int k = 0; k < 4; k++) { c.row0[k] = toLocal.m[0][k]; c.row1[k] = toLocal.m[1][k]; c.row2[k] = toLocal.m[2][k]; }
+        c.bctr[0] = ctr.x; c.bctr[1] = ctr.y; c.bctr[2] = ctr.z; c.bctr[3] = v->p[OFX_FEATHER];
+        c.bhalf[0] = half.x; c.bhalf[1] = half.y; c.bhalf[2] = half.z; c.bhalf[3] = mode;
+        c.sun[0] = sunU; c.sun[1] = sunV; c.sun[2] = sunVis;
+        c.sunCol[0] = sunCol[0]; c.sunCol[1] = sunCol[1]; c.sunCol[2] = sunCol[2];
+
+        int texBits = 0;
+        for (int k = 0; k < 4; k++)
+        {
+            const int t = v->tex[k];
+            const bool ok = t > 0 && t < (int)g_scene.textures.size() && t < (int)GHOST_MAX_TEXTURES;
+            j.tex[k] = ok ? t : 0;
+            if (ok) texBits |= 1 << k;
+        }
+        c.misc[3] = (float)texBits;
+        memcpy(c.prm, v->p, sizeof c.prm);
+        n++;
+    }
+    return n;
+}
 // ============================================================
 //  One viewport = one surface + one camera. The GPU is idle between viewports
 //  (EndFrame waits), so the constant buffer slots are simply reused.
@@ -3523,10 +3666,11 @@ static void RenderViewport(int vp)
         g_lastRW[vp] = rw; g_lastRH[vp] = rh;
     }
     if (!taa) GhostTAA_Release(g_taa, vp);
-    bool smaa = g_smaaOn && !msaa && !taa && g_smaa.ready && !preview;
+    const bool ldrAA = GhostFmt().mode == GhostColorMode::SDR;
+    bool smaa = g_smaaOn && ldrAA && !msaa && !taa && g_smaa.ready && !preview;
     if (smaa && GhostSMAA_Ensure(g_rhi, g_smaa, vp, rw, rh) != GHOST_OK) smaa = false;
     if (!smaa) GhostSMAA_Release(g_smaa, vp);
-    bool fxaa = g_fxaaOn && !msaa && !taa && !smaa && g_fxaa.ready && !preview;
+    bool fxaa = g_fxaaOn && ldrAA && !msaa && !taa && !smaa && g_fxaa.ready && !preview;
     if (fxaa && GhostFXAA_Ensure(g_rhi, g_fxaa, vp, rw, rh) != GHOST_OK) fxaa = false;
     if (!fxaa) GhostFXAA_Release(g_fxaa, vp);
     g_fxaa.quality = g_fxaaQuality;
@@ -3598,6 +3742,7 @@ static void RenderViewport(int vp)
         RenderShadowPass(sceneCB, eye, forward, rw, rh);
         GhostProf_Mark(g_rhi, g_prof, GP_SHADOW);
     }
+    sceneCB.outP[0] = (float)(int)GhostFmt().mode;  sceneCB.outP[1] = GhostFmt().paperWhite;
     GhostUpdateSceneCB(g_pipeline, &sceneCB);
 
     // ---- Draw scene objects (one draw per run of faces that share a material) ----
@@ -3730,7 +3875,19 @@ DrawSceneColor(view, proj, eye, true, overlays, preview, preview ? g_vp[vp].solo
             ID3D12Resource* ssrDep = taa ? g_taa.depth[vp].Get() : g_pipeline->depthBuffers[vp].Get();
             GhostPost_SSRCapture(g_rhi, g_post, vp, hdrRes, ssrDep, rw, rh, v12, p8);
         }
-
+        // ---- Overlay Filter FX: on the finished 1x image (after MSAA / TAA resolve), before bloom and the tone map ----
+        if (!preview && g_post.fxReady)
+        {
+            static GhostFxJob fxJobs[GHOST_FX_MAX_PASSES];
+            const int fxN = BuildOverlayJobs(vp, eye, forward, right, view, proj, projClean, rw, rh, fxJobs);
+            if (fxN > 0)
+            {
+                ID3D12Resource* fxDep = taa ? g_taa.depth[vp].Get() : g_pipeline->depthBuffers[vp].Get();
+                GhostPost_ToRT(g_rhi, g_post, vp);
+                GhostPost_Overlay(g_rhi, g_pipeline, g_post, vp, hdrRes, GhostPost_RTV(g_post, vp), fxDep, rw, rh, fxJobs, fxN);
+                GhostPost_ToSRV(g_rhi, g_post, vp);
+            }
+        }
         const GhostPostSettings postCfg = preview ? GhostPostSettings() : postFx;     // the preview window never blooms
         GhostPost_Bloom(g_rhi, g_post, vp, rw, rh, postCfg);                                // HDR -> bloom chain (only if enabled)
         // ---- Tone map into the destination (offscreen image, or the window back buffer) ----

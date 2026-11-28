@@ -262,7 +262,7 @@ namespace GhostShell
         public float rx, ry, rz;
         public float sx, sy, sz;
         public float radius, blend;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)] public float[] p;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 96)] public float[] p;    
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)] public int[] tex;
     }
     [StructLayout(LayoutKind.Sequential)]
@@ -838,6 +838,12 @@ namespace GhostShell
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_SetFXAAQuality(int q);
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetFXAAQuality();
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetFXAAAvailable();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_SetColorMode(int mode, int preciseScene);
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetColorMode();
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetSceneBitsPerPixel();
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetHdrDisplay();
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_SetPaperWhite(float nits);
 
 
     }

@@ -11,8 +11,14 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <string>
-
+/*
 constexpr DXGI_FORMAT GHOST_HDR_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;   // scene color: gamma-encoded floats, values above 1.0 are kept
+*/
+
+#define GHOST_HDR_FORMAT (GhostFmt().scene)                              // scene colour: follows the Color Mode
+constexpr DXGI_FORMAT GHOST_DATA_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT; // buffers that need alpha / full precision (SSGI)
+
+
 constexpr unsigned int GHOST_MAX_PROBES = 8;                                // Reflection Captures sampled by the scene shader at once
 constexpr unsigned int GHOST_MAX_FOGVOLS = 8;                               // Fog Volumes the fog pass sees at once
 
@@ -98,7 +104,7 @@ struct GhostSceneCB                 // matches cbuffer SceneBuffer (b1)
     GhostGPUFogVol fogVols[GHOST_MAX_FOGVOLS];
     float        ssrA[4], ssrB[4], ssrC[4], ssrD[4];     // see GhostPS.hlsl
     float        ssrView[3][4];                           // previous frame's view matrix, rows 0..2
-
+    float        outP[4];                                 // x output mode (0 SDR, 1 HDR10, 2 scRGB), y paper white nits
 };                               // 32 + 16*80 = 1312 bytes
 
 
@@ -120,14 +126,7 @@ constexpr unsigned int GHOST_MAX_SHADOW_CASTERS = 2048;          // was 256: thi
 constexpr unsigned int GHOST_SHADOW_CB_SLOTS = 2048;            // shadow constant buffer slots: one per caster, or per material run of a masked model
 constexpr unsigned int GHOST_SHADOW_SRV_INDEX = GHOST_MAX_TEXTURES + GHOST_MAX_SURFACES;   // last slot of the SRV heap
 
-/*
-constexpr unsigned int GHOST_PROBE_SRV_BASE = GHOST_SHADOW_SRV_INDEX + 1;                  // probe cubemaps: heap slots right after the shadow map (t2..t9)
-constexpr unsigned int GHOST_FOG_SRV_BASE = GHOST_PROBE_SRV_BASE + GHOST_MAX_PROBES;       // t10 = scene depth, t11 = scene colour copy (the fog pass writes both every frame)
-constexpr unsigned int GHOST_DATA_SRV_BASE = GHOST_FOG_SRV_BASE + 2;                       // linear (UNORM) view of every texture, same order as the ids
 
-constexpr unsigned int GHOST_SSR_SRV_BASE = GHOST_FOG_SRV_BASE + 2;                        // t12 = SSR history colour, t13 = SSR history view depth
-constexpr unsigned int GHOST_DATA_SRV_BASE = GHOST_SSR_SRV_BASE + 2;                       // linear (UNORM) view of every texture, same order as the ids
-*/
 
 constexpr unsigned int GHOST_PROBE_SRV_BASE = GHOST_SHADOW_SRV_INDEX + 1;  // t2..t9
 

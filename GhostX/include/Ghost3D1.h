@@ -1,4 +1,16 @@
+// Ghost3D1.h : shared basic types (result codes + color). Legacy GhostBoot/GhostClear/... removed: the RHI class replaced them.
+/*
+#pragma once
+
+typedef long GhostResult;
+constexpr long GHOST_OK = 0L;
+constexpr long GHOST_FAIL = -1L;
+
+struct GhostColor { float r, g, b, a; };
+*/
+
 // Ghost3D1.h
+
 #pragma once
 #include <Windows.h>
 

@@ -2,8 +2,12 @@
 #pragma once
 #include <Windows.h>
 #include <d3d12.h>
+#include <dxgi1_6.h>
+
 #include "Ghost3D1.h"   // GhostResult, GhostColor
 #include <functional>
+
+
 // ---- Backend selector ----
 enum class RHIType
 {
@@ -14,7 +18,20 @@ enum class RHIType
 };
 
 constexpr int GHOST_MAX_SURFACES = 5;     // surface 0 = main view, 1..4 = camera windows
+enum class GhostColorMode : int { SDR = 0, HDR10 = 1, ScRGB = 2 };
 
+struct GhostFormats
+{
+    GhostColorMode requested = GhostColorMode::SDR;   // what the user asked for (set before Init)
+    GhostColorMode mode = GhostColorMode::SDR;        // what is really in use
+    bool           hdrDisplay = false;                // monitor is in Windows HDR mode
+    DXGI_FORMAT    scene = DXGI_FORMAT_R16G16B16A16_FLOAT;  // scene colour; the engine picks it right after RHI Init
+    DXGI_FORMAT    display = DXGI_FORMAT_R8G8B8A8_UNORM;    // swap chain + every pass that draws into it
+    DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    float          paperWhite = 200.0f;               // nits (HDR modes)
+    float          peakNits = 1000.0f;                // display peak (HDR modes)
+};
+inline GhostFormats& GhostFmt() { static GhostFormats f; return f; }
 // ---- The interface ----
 // Nobody above this layer ever sees a ComPtr, a VkDevice, or a DXGI type.
 // GhostPipeline is the one exception: it is DX12-specific today and will

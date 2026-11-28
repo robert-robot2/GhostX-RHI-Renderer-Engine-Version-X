@@ -193,7 +193,7 @@ bool GhostShafts_Draw(IGhostRHI* rhi, GhostShafts& s, int vp,
         D3D12_RESOURCE_DESC rd = {};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-        rd.Format = GHOST_HDR_FORMAT;
+        rd.Format = GHOST_DATA_FORMAT;
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
@@ -209,7 +209,7 @@ bool GhostShafts_Draw(IGhostRHI* rhi, GhostShafts& s, int vp,
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sv.Texture2D.MipLevels = 1;
-    sv.Format = GHOST_HDR_FORMAT;
+    sv.Format = GHOST_DATA_FORMAT;
     dev->CreateShaderResourceView(copy, &sv, cpu);
     cpu.ptr += s.inc;
     sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;

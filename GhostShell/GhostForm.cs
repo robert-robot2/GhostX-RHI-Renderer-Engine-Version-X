@@ -334,6 +334,10 @@ namespace GhostShell
             // Init engine once the handle exists
             Shown += (s, e) =>
             {
+                if (!GhostPlayer.IsPlayer)
+                    GhostEngine.GhostEngine_SetColorMode(GhostSettings.Data.ColorMode, GhostSettings.Data.ScenePrecise);
+                GhostEngine.GhostEngine_SetPaperWhite(GhostSettings.Data.PaperWhite);           
+
                 int result = GhostEngine.GhostEngine_Init(
                     _renderPanel.Handle,
                     (uint)_renderPanel.ClientSize.Width,

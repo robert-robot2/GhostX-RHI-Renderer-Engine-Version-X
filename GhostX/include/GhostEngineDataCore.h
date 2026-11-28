@@ -1,6 +1,26 @@
 
 // GhostEngineDataCore.h
 
+// Averages the GPU profiler over 300 frames and prints one line to the Output window. Delete when done measuring.
+static void ProfLog()
+{
+    static double sum[8] = {}, tot = 0.0;
+    static int n = 0;
+    if (!g_prof.valid) return;
+    for (int i = 1; i < 8; i++) sum[i] += g_prof.seg[i];
+    tot += g_prof.total;
+    if (++n < 300) return;
+    const char* mode[3] = { "SDR", "HDR10", "scRGB" };
+    char b[320];
+    snprintf(b, sizeof b, "[GhostX] prof  %s  scene=%dbpp  msaa=%ux  %dx%d | GPU %.2f ms | scene %.2f  msaa+resolve %.2f  fx %.2f  tonemap %.2f  ui %.2f\n",
+        mode[(int)GhostFmt().mode], GhostEngine_GetSceneBitsPerPixel(), (unsigned)g_msaa.active, g_mainRW, g_mainRH,
+        tot / n, sum[3] / n, sum[4] / n, sum[5] / n, sum[6] / n, sum[7] / n);
+    OutputDebugStringA(b);
+    for (int i = 0; i < 8; i++) sum[i] = 0.0;
+    tot = 0.0; n = 0;
+}
+
+
 void GhostEngine_Tick()
 {
     if (!g_rhi || !g_pipeline) return;
@@ -192,7 +212,8 @@ void GhostEngine_Tick()
         if (GhostSetShadowSize(g_rhi, g_pipeline, (unsigned int)g_scene.shadowRes) != GHOST_OK)
             g_scene.shadowRes = (int)g_pipeline->shadowSize;              // could not allocate: keep what works
     if (g_smaaOn && g_smaa.ready && g_smaa.quality != g_smaaQuality) GhostSMAA_SetQuality(g_rhi, g_smaa, g_smaaQuality);
-    GhostMSAA_Apply(g_rhi, g_pipeline, g_msaa, (g_taaOn || g_smaaOn || g_fxaaOn) ? 1 : g_msaaWanted);   // TAA, SMAA, FXAA and MSAA are exclusive
+    GhostMSAA_Apply(g_rhi, g_pipeline, g_msaa,
+        (g_taaOn || (GhostFmt().mode == GhostColorMode::SDR && (g_smaaOn || g_fxaaOn))) ? 1 : g_msaaWanted);
     g_frameNo++;
     UpdateCelestialLights();
     UpdateProbes(dt);
@@ -200,6 +221,7 @@ void GhostEngine_Tick()
     // ---- Render: camera windows first, the main view last (it carries the vsync) ----
     for (int vp = 1; vp < GHOST_MAX_SURFACES; vp++)
         if (g_vp[vp].alive) RenderViewport(vp);
+    ProfLog();
     RenderViewport(0);
     g_rhi->SetCurrentSurface(0);
 }
@@ -3618,13 +3640,14 @@ void GhostEngine_SetSMAA(int on) { g_smaaOn = on ? 1 : 0; if (g_smaaOn) { g_taaO
 int  GhostEngine_GetSMAA() { return g_smaaOn; }
 void GhostEngine_SetSMAAQuality(int q) { g_smaaQuality = q < 0 ? 0 : (q > 3 ? 3 : q); }
 int  GhostEngine_GetSMAAQuality() { return g_smaaQuality; }
-int  GhostEngine_GetSMAAAvailable() { return g_smaa.ready ? 1 : 0; }
+int  GhostEngine_GetSMAAAvailable() { return (g_smaa.ready && GhostFmt().mode == GhostColorMode::SDR) ? 1 : 0; }
+
 
 void GhostEngine_SetFXAA(int on) { g_fxaaOn = on ? 1 : 0; if (g_fxaaOn) { g_taaOn = 0; g_smaaOn = 0; g_msaaWanted = 1; } }
 int  GhostEngine_GetFXAA() { return g_fxaaOn; }
 void GhostEngine_SetFXAAQuality(int q) { g_fxaaQuality = q < 0 ? 0 : (q > 2 ? 2 : q); }
 int  GhostEngine_GetFXAAQuality() { return g_fxaaQuality; }
-int  GhostEngine_GetFXAAAvailable() { return g_fxaa.ready ? 1 : 0; }
+int  GhostEngine_GetFXAAAvailable() { return (g_fxaa.ready && GhostFmt().mode == GhostColorMode::SDR) ? 1 : 0; }
 
 
 void GhostEngine_SetPadSettings(float deadzone, int rumble, int slot) { GhostPad_SetSettings(deadzone, rumble != 0, slot); }
@@ -4574,3 +4597,13 @@ void GhostEngine_GetFoliageStats(GhostFoliageStatsInfo* out)
     for (const GhostFoliageLayer& L : S.layers) chunks += (int)L.chunks.size();
     *out = { (int)S.layers.size(), chunks, (int)GhostFoliage_TotalInstances(), g_foliDrawnChunks, g_foliDrawnInst, g_foliShadowChunks };
 }
+
+void GhostEngine_SetColorMode(int mode, int preciseScene)
+{
+    g_colorModeWanted = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
+    g_scenePrecise = preciseScene ? 1 : 0;
+}
+int  GhostEngine_GetColorMode() { return (int)GhostFmt().mode; }
+int  GhostEngine_GetSceneBitsPerPixel() { return GhostFmt().scene == DXGI_FORMAT_R16G16B16A16_FLOAT ? 64 : 32; }
+int  GhostEngine_GetHdrDisplay() { return GhostFmt().hdrDisplay ? 1 : 0; }
+void GhostEngine_SetPaperWhite(float n) { GhostFmt().paperWhite = (n != n) ? 200.0f : (n < 80.0f ? 80.0f : (n > 1000.0f ? 1000.0f : n)); }

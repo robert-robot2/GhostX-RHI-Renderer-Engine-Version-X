@@ -233,7 +233,7 @@ struct GhostVolumeInfo
     float rx, ry, rz;                           // degrees
     float sx, sy, sz;                           // box size
     float radius, blend;
-    float p[16];                                // per-type parameters (later phases)
+    float p[96];                                // per-type parameters (later phases)
     int   tex[4];                               // per-type texture ids (later phases)
 };
 
@@ -630,5 +630,11 @@ extern "C"
     GHOST_API void GhostEngine_SetFoliagePaintMode(int on);       // defined in the engine glue (Phase 2)
     GHOST_API int  GhostEngine_GetFoliagePaintMode();
     GHOST_API void GhostEngine_GetFoliageStats(GhostFoliageStatsInfo* out);
+
+    GHOST_API void  GhostEngine_SetColorMode(int mode, int preciseScene);   // BEFORE GhostEngine_Init. 0 SDR, 1 HDR10, 2 scRGB
+    GHOST_API int   GhostEngine_GetColorMode();             // the mode really in use (HDR falls back to SDR)
+    GHOST_API int   GhostEngine_GetSceneBitsPerPixel();     // 32 or 64
+    GHOST_API int   GhostEngine_GetHdrDisplay();            // 1 = the monitor is in Windows HDR mode
+    GHOST_API void  GhostEngine_SetPaperWhite(float nits);  // 80..1000, live
 
 }

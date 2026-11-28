@@ -3,6 +3,7 @@
 #include <d3dcompiler.h>
 #include <math.h>
 #include <string.h>
+#include <string>
 
 // ============================================================
 //  Tone map. The scene target holds GAMMA-ENCODED floats (what PSMain writes, minus the clamp).
@@ -16,6 +17,7 @@ cbuffer TmCB : register(b0)
 {
     float4 tm;      // x exposure (linear multiplier), y mode, z white point, w bloom on (0 / 1)
     float4 bl;      // rgb = bloom tint * intensity
+    float4 outp;
 };
 
 float4 TmVS(uint vid : SV_VertexID) : SV_POSITION
@@ -46,6 +48,27 @@ float3 TmNeutral(float3 c)                      // Khronos PBR Neutral: keeps hu
     return lerp(c, float3(newPeak, newPeak, newPeak), g);
 }
 
+static const float3x3 M709to2020 = {
+    0.6274040, 0.3292820, 0.0433136,
+    0.0690970, 0.9195400, 0.0113612,
+    0.0163916, 0.0880132, 0.8955950 };
+
+float3 PQEncode(float3 nits)
+{
+    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    float3 y = pow(saturate(nits / 10000.0f), m1);
+    return pow((c1 + c2 * y) / (1.0f + c3 * y), m2);
+}
+
+float3 HdrRolloff(float3 c, float headroom)     // 1.0 = paper white. Untouched below the knee, approaches 'headroom' above it, keeps hue
+{
+    const float knee = 0.75f;
+    float peak = max(c.r, max(c.g, c.b));
+    if (peak <= knee) return c;
+    float over = peak - knee, room = max(headroom - knee, 0.01f);
+    return c * ((knee + room * over / (over + room)) / peak);
+}
+
 float4 TmPS(float4 pos : SV_POSITION) : SV_TARGET
 {
     float3 enc = gHdr.Load(int3(int2(pos.xy), 0)).rgb;
@@ -55,6 +78,14 @@ float4 TmPS(float4 pos : SV_POSITION) : SV_TARGET
         uint bw, bh;
         gHdr.GetDimensions(bw, bh);
         lin += gBloom.SampleLevel(sLin, pos.xy / float2((float)bw, (float)bh), 0).rgb * bl.rgb;
+    }
+
+    int outMode = (int)(bl.w + 0.5f);
+    if (outMode != 0)                                                     // HDR output: no 0..1 clamp
+    {
+        lin = HdrRolloff(max(lin, 0.0f), max(outp.y / outp.x, 1.0f));
+        if (outMode == 2) return float4(lin * (outp.x / 80.0f), 1.0f);    // scRGB: linear, 1.0 = 80 nits
+        return float4(PQEncode(mul(M709to2020, lin) * outp.x), 1.0f);     // HDR10: Rec.2020 + PQ
     }
     int mode = (int)(tm.y + 0.5f);
     if (mode == 1)      lin = TmReinhard(lin, max(tm.z, 1.0f));
@@ -391,7 +422,7 @@ static void InitSsao(ID3D12Device* dev, GhostPost& t)
     D3D12_GRAPHICS_PIPELINE_STATE_DESC ao = d, bl = d, cp = d;
     ao.RTVFormats[0] = DXGI_FORMAT_R8_UNORM;  ao.PS = { p1->GetBufferPointer(), p1->GetBufferSize() };
     bl.RTVFormats[0] = DXGI_FORMAT_R8_UNORM;  bl.PS = { p2->GetBufferPointer(), p2->GetBufferSize() };
-    cp.RTVFormats[0] = GHOST_HDR_FORMAT;      cp.PS = { p3->GetBufferPointer(), p3->GetBufferSize() };
+    cp.RTVFormats[0] = GHOST_DATA_FORMAT;    cp.PS = { p3->GetBufferPointer(), p3->GetBufferSize() };
     if (FAILED(dev->CreateGraphicsPipelineState(&ao, IID_PPV_ARGS(&t.ssaoPso))) ||
         FAILED(dev->CreateGraphicsPipelineState(&bl, IID_PPV_ARGS(&t.ssaoBlurPso))) ||
         FAILED(dev->CreateGraphicsPipelineState(&cp, IID_PPV_ARGS(&t.ssaoCompPso))))
@@ -730,7 +761,7 @@ static void InitSsgi(ID3D12Device* dev, GhostPost& t)
     d.InputLayout = { nullptr, 0 };
     d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     d.NumRenderTargets = 1;
-    d.RTVFormats[0] = GHOST_HDR_FORMAT;
+    d.RTVFormats[0] = GHOST_DATA_FORMAT;
     d.SampleDesc.Count = 1;
     d.SampleMask = UINT_MAX;
     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -741,6 +772,7 @@ static void InitSsgi(ID3D12Device* dev, GhostPost& t)
     d.DSVFormat = DXGI_FORMAT_UNKNOWN;
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g = d, b = d, c = d;
+    c.RTVFormats[0] = GHOST_DATA_FORMAT; // NEW: the composite draws into the scene colour target
     g.PS = { p1->GetBufferPointer(), p1->GetBufferSize() };
     b.PS = { p2->GetBufferPointer(), p2->GetBufferSize() };
     c.PS = { p3->GetBufferPointer(), p3->GetBufferSize() };
@@ -764,6 +796,411 @@ static void InitSsgi(ID3D12Device* dev, GhostPost& t)
     t.ssgiReady = true;
 }
 
+
+// ============================================================
+//  Overlay Filter FX shader. The parameter indexes (OFX_*) are generated from GHOST_OFX_PARAMS, so they always match the C++ side.
+// ============================================================
+static const char* kOverlayFxHLSL_A = R"HLSL(
+Texture2D<float>  gDepth : register(t0);
+Texture2D<float4> gScene : register(t1);
+Texture2D<float4> gT0    : register(t2);     // grain / noise texture
+Texture2D<float4> gT1    : register(t3);     // lens dirt
+Texture2D<float4> gT2    : register(t4);     // distortion map
+Texture2D<float4> gT3    : register(t5);     // overlay texture
+SamplerState sClamp : register(s0);
+SamplerState sWrap  : register(s1);
+
+cbuffer FxCB : register(b0)
+{
+    float4 cam;      // p00 p11 p02 p12
+    float4 cam2;     // p22 p23 width height
+    float4 misc;     // x time, z aspect, w texture bits
+    float4 row0;
+    float4 row1;
+    float4 row2;
+    float4 bctr;     // xyz centre, w feather
+    float4 bhalf;    // xyz half size, w mask mode
+    float4 sun;      // xy uv, z visibility
+    float4 sunCol;
+    float4 prm[OFX_VEC4S];
+};
+
+static const uint FX_GRAIN = 1u, FX_GLARE = 2u, FX_NOISE = 4u, FX_BASE = 8u, FX_VIGNETTE = 16u, FX_CHROMA = 32u, FX_GRADE = 64u,
+                  FX_SEPIA = 128u, FX_GRAY = 256u, FX_NIGHT = 512u, FX_INFRARED = 1024u, FX_BLUR = 2048u, FX_DISTORT = 4096u;
+
+float  P(int i)  { return prm[i >> 2][i & 3]; }
+float3 P3(int i) { return float3(P(i), P(i + 1), P(i + 2)); }
+bool   On(uint bit) { return (((uint)(P(OFX_MASK) + 0.5f)) & bit) != 0u; }
+bool   HasTex(int k) { return (((uint)(misc.w + 0.5f)) & (1u << k)) != 0u; }
+float  Sq(float x) { return x * x; }
+float  Luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
+
+float Hash12(float2 p) { float3 p3 = frac(float3(p.xyx) * 0.1031f); p3 += dot(p3, p3.yzx + 33.33f); return frac((p3.x + p3.y) * p3.z); }
+float3 Hash32(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
+    p3 += dot(p3, p3.yxz + 33.33f);
+    return frac((p3.xxy + p3.yzz) * p3.zyx);
+}
+float VNoise(float2 p)
+{
+    float2 i = floor(p), f = frac(p);
+    f = f * f * (3.0f - 2.0f * f);
+    return lerp(lerp(Hash12(i), Hash12(i + float2(1, 0)), f.x), lerp(Hash12(i + float2(0, 1)), Hash12(i + float2(1, 1)), f.x), f.y);
+}
+
+float4 FxVS(uint vid : SV_VertexID) : SV_POSITION
+{
+    float2 c = float2((vid << 1) & 2, vid & 2);
+    return float4(c * 2.0f - 1.0f, 0.0f, 1.0f);
+}
+
+float3 ViewPos(int2 px, float z)
+{
+    float2 ndc = float2(((float)px.x + 0.5f) / cam2.z * 2.0f - 1.0f, 1.0f - ((float)px.y + 0.5f) / cam2.w * 2.0f);
+    return float3((ndc.x - cam.z) / cam.x, (ndc.y - cam.w) / cam.y, 1.0f) * z;
+}
+
+// Object / Landscape scope: is the pixel's 3D position inside the box? Feather fades outward from the box edge.
+float ScopeMask(int2 px)
+{
+    if (bhalf.w < 0.5f) return 1.0f;
+    float d = gDepth.Load(int3(px, 0));
+    if (d >= 0.99999f) return 0.0f;                                  // the sky is never part of an object or the landscape
+    float3 v = ViewPos(px, cam2.y / (d - cam2.x));
+    float3 l = float3(dot(row0.xyz, v) + row0.w, dot(row1.xyz, v) + row1.w, dot(row2.xyz, v) + row2.w);
+    float3 q = abs((l - bctr.xyz) / max(bhalf.xyz, 1e-4f));
+    float m = max(q.x, max(q.y, q.z));
+    return saturate((1.0f + bctr.w - m) / max(bctr.w, 0.001f));
+}
+
+float3 SceneAt(float2 uv) { return gScene.SampleLevel(sClamp, uv, 0).rgb; }
+
+float2 Distort(float2 uv)
+{
+    const float amt = P(OFX_DIST_AMOUNT), fq = P(OFX_DIST_FREQ);
+    const int   ty = (int)(P(OFX_DIST_TYPE) + 0.5f);
+    const float t = misc.x * P(OFX_DIST_SPEED);
+    const float2 c = uv - 0.5f;
+    if (ty == 0)                                                     // lens: + / - flips barrel / pincushion
+    {
+        const float2 a = float2(c.x * misc.z, c.y);
+        return 0.5f + c * (1.0f + amt * dot(a, a) * 2.0f);
+    }
+    if (ty == 1) return uv + float2(sin(uv.y * fq + t), cos(uv.x * fq + t * 0.8f)) * amt * 0.05f;
+    if (ty == 2)                                                     // ripple from the screen centre
+    {
+        const float d = length(float2(c.x * misc.z, c.y));
+        return uv + c / max(length(c), 1e-4f) * sin(d * fq - t) * amt * 0.05f;
+    }
+    if (HasTex(2))                                                   // texture map (normal / flow map), scrolled
+    {
+        const float2 m = gT2.SampleLevel(sWrap, uv * (fq * 0.125f) + t * 0.02f, 0).rg * 2.0f - 1.0f;
+        return uv + m * amt * 0.2f;
+    }
+    return uv;
+}
+
+float3 BlurAt(float2 uv)
+{
+    const int    ty = (int)(P(OFX_BLUR_TYPE) + 0.5f);
+    const float  r = P(OFX_BLUR_RADIUS);
+    const float2 px = 1.0f / cam2.zw;
+    const float  a = radians(P(OFX_BLUR_ANGLE));
+    float3 acc = float3(0, 0, 0);
+    [unroll] for (int i = 0; i < 16; i++)
+    {
+        const float t = ((float)i + 0.5f) / 16.0f;
+        float2 o;
+        if (ty == 1)      o = (0.5f - uv) * t * r * 0.01f;                                                   // radial / zoom
+        else if (ty == 2) o = float2(cos(a), sin(a)) * (t - 0.5f) * 2.0f * r * px;                           // directional
+        else              o = float2(cos((float)i * 2.39996f), sin((float)i * 2.39996f)) * sqrt(t) * r * px; // soft disc
+        acc += SceneAt(uv + o);
+    }
+    return lerp(SceneAt(uv), acc / 16.0f, P(OFX_BLUR_AMOUNT));
+}
+
+float3 BaseFetch(float2 uv) { return On(FX_BLUR) ? BlurAt(uv) : SceneAt(uv); }
+
+float3 Fetch(float2 uv)                                              // scene colour, with blur and chromatic aberration applied
+{
+    if (!On(FX_CHROMA)) return BaseFetch(uv);
+    const float  amt = P(OFX_CA_AMOUNT), pw = P(OFX_CA_POWER);
+    const float2 c = uv - 0.5f;
+    const float  a = radians(P(OFX_CA_ANGLE));
+    const float2 off = (pw < 0.001f) ? float2(cos(a), sin(a)) * amt : c * amt * 2.0f * pow(saturate(length(c) * 2.0f), pw);
+    return float3(BaseFetch(uv + off).r, BaseFetch(uv).g, BaseFetch(uv - off).b);
+}
+)HLSL";
+
+static const char* kOverlayFxHLSL_B = R"HLSL(
+float3 HueShift(float3 c, float deg)
+{
+    const float a = radians(deg), cs = cos(a), sn = sin(a);
+    const float3 k = float3(0.57735f, 0.57735f, 0.57735f);
+    return c * cs + cross(k, c) * sn + k * dot(k, c) * (1.0f - cs);
+}
+
+float3 Thermal(float t)
+{
+    t = saturate(t);
+    float3 c = lerp(float3(0.0f, 0.0f, 0.1f), float3(0.5f, 0.0f, 0.6f), smoothstep(0.0f, 0.25f, t));
+    c = lerp(c, float3(1.0f, 0.1f, 0.1f), smoothstep(0.25f, 0.5f, t));
+    c = lerp(c, float3(1.0f, 0.85f, 0.1f), smoothstep(0.5f, 0.8f, t));
+    return lerp(c, float3(1.0f, 1.0f, 1.0f), smoothstep(0.8f, 1.0f, t));
+}
+
+float3 Grade(float3 c)
+{
+    c = c * P(OFX_CG_GAIN) + P(OFX_CG_LIFT) + P(OFX_CG_BRIGHT);
+    c = (c - 0.5f) * P(OFX_CG_CONTRAST) + 0.5f;
+    c = pow(max(c, 0.0f), 1.0f / max(P(OFX_CG_GAMMA), 0.01f));
+    c = lerp(Luma(c).xxx, c, P(OFX_CG_SAT));
+    c.r *= 1.0f + P(OFX_CG_TEMP) * 0.25f;
+    c.b *= 1.0f - P(OFX_CG_TEMP) * 0.25f;
+    c.g *= 1.0f - P(OFX_CG_TINT) * 0.2f;
+    return HueShift(c, P(OFX_CG_HUE));
+}
+
+float3 Sepia(float3 c)
+{
+    return float3(dot(c, float3(0.393f, 0.769f, 0.189f)), dot(c, float3(0.349f, 0.686f, 0.168f)), dot(c, float3(0.272f, 0.534f, 0.131f)));
+}
+
+float3 NightVision(float3 c, float2 uv, int2 px)
+{
+    float l = Luma(c) * P(OFX_NV_GAIN);
+    l = 1.0f - exp(-l * 1.5f);
+    l += (Hash12(float2(px) + floor(misc.x * 30.0f) * 7.31f) - 0.5f) * P(OFX_NV_NOISE);
+    l *= 1.0f - P(OFX_NV_SCAN) * 0.5f * (float)(px.y & 1);
+    const float2 q = (uv - 0.5f) * float2(misc.z, 1.0f);
+    l *= 1.0f - smoothstep(0.55f, 0.95f, length(q)) * 0.6f;          // goggle-style dark edge
+    return saturate(l) * P3(OFX_NV_R);
+}
+
+float3 Infrared(float3 c)
+{
+    const float foliage = saturate((c.g - max(c.r, c.b)) * 4.0f);    // "green things" stand in for foliage
+    const float l = saturate(Luma(c) + foliage * P(OFX_IR_FOLIAGE) * 0.6f);
+    float3 aero = float3(c.g, c.r, c.b);                              // false colour film: foliage turns pink / red
+    aero = lerp(aero, float3(1.0f, 0.35f, 0.5f) * (0.6f + l), foliage * P(OFX_IR_FOLIAGE));
+    const float3 res = lerp(aero, Thermal(l), P(OFX_IR_HEAT));
+    return saturate((res - 0.5f) * P(OFX_IR_CONTRAST) + 0.5f);
+}
+
+float3 BaseColor(float3 c, float2 uv)
+{
+    float3 b = P3(OFX_BASE_R);
+    float  a = P(OFX_BASE_AMOUNT);
+    if (HasTex(3))
+    {
+        const float4 t = gT3.SampleLevel(sWrap, uv * P(OFX_BASE_TILE), 0);
+        b = lerp(b, t.rgb, P(OFX_BASE_TEX));
+        a *= lerp(1.0f, t.a, P(OFX_BASE_TEX));
+    }
+    const int m = (int)(P(OFX_BASE_BLEND) + 0.5f);
+    float3 r = b;
+    if (m == 1) r = c * b;
+    else if (m == 2) r = 1.0f - (1.0f - c) * (1.0f - b);
+    else if (m == 3) r = c + b;
+    else if (m == 4) r = lerp(2.0f * c * b, 1.0f - 2.0f * (1.0f - c) * (1.0f - b), step(0.5f, c));
+    return lerp(c, r, saturate(a));
+}
+
+float3 Vignette(float3 c, float2 uv)
+{
+    float2 q = (uv - 0.5f) * 2.0f;
+    const float sx = lerp(1.0f, misc.z, P(OFX_VIG_ROUND));
+    q.x *= sx;
+    const float r = length(q) / length(float2(sx, 1.0f));            // the screen corner = 1
+    const float f = smoothstep(P(OFX_VIG_RADIUS), P(OFX_VIG_RADIUS) + P(OFX_VIG_SOFT), r);
+    return lerp(c, P3(OFX_VIG_R), f * P(OFX_VIG_INTENSITY));
+}
+
+float SunOcclusion()
+{
+    if (P(OFX_GLARE_OCCLUDE) < 0.5f) return 1.0f;
+    static const float2 kO[5] = { float2(0, 0), float2(10, 0), float2(-10, 0), float2(0, 10), float2(0, -10) };
+    float vis = 0.0f;
+    [unroll] for (int i = 0; i < 5; i++)
+    {
+        const int2 q = clamp(int2(sun.xy * cam2.zw + kO[i]), int2(0, 0), int2(cam2.zw) - 1);
+        vis += (gDepth.Load(int3(q, 0)) >= 0.99999f) ? 0.2f : 0.0f;   // sky at the sun's position = visible
+    }
+    return vis;
+}
+
+float3 Glare(float2 uv)
+{
+    if (sun.z <= 0.001f) return float3(0, 0, 0);
+    const float2 asp = float2(misc.z, 1.0f);
+    const float2 d = (uv - sun.xy) * asp;
+    const float  r = length(d);
+    const float  sz = max(P(OFX_GLARE_SIZE), 0.02f);
+    const float  core = exp(-Sq(r / (sz * 0.12f)));
+    const float  halo = 0.35f / (1.0f + Sq(r / (sz * 0.45f)));
+    const float  streak = exp(-abs(d.y) / (sz * 0.025f)) * exp(-abs(d.x) / (sz * 1.6f))
+                        + 0.4f * exp(-abs(d.x) / (sz * 0.025f)) * exp(-abs(d.y) / (sz * 1.2f));
+    float ghost = 0.0f;
+    const float2 axis = float2(0.5f, 0.5f) - sun.xy;
+    [unroll] for (int k = 1; k <= 3; k++)                              // lens ghost rings along the line through the screen centre
+    {
+        const float2 gp = sun.xy + axis * (0.55f * (float)k);
+        const float  gr = length((uv - gp) * asp);
+        ghost += exp(-Sq((gr - sz * 0.18f * (float)k) / (sz * 0.06f))) * (0.25f / (float)k);
+    }
+    float dirt = 1.0f;
+    if (HasTex(1)) dirt = lerp(1.0f, Luma(gT1.SampleLevel(sWrap, uv, 0).rgb) * 3.0f, P(OFX_GLARE_DIRT));
+    return P3(OFX_GLARE_R) * sunCol.rgb * P(OFX_GLARE_INTENSITY) * sun.z * SunOcclusion()
+         * (core + halo * dirt + streak * P(OFX_GLARE_STREAKS) + ghost);
+}
+
+float3 NoiseFx(float3 c, int2 px, float2 uv)
+{
+    const float  sz = max(P(OFX_NOISE_SCALE), 1.0f);
+    const float  t = floor(misc.x * P(OFX_NOISE_SPEED));
+    const int    ty = (int)(P(OFX_NOISE_TYPE) + 0.5f);
+    const float2 gp = floor(float2(px) / sz);
+    float3 n;
+    if (ty == 0) n = Hash12(gp + t * 13.7f).xxx;
+    else if (ty == 1) n = Hash32(gp + t * 13.7f);
+    else if (ty == 2) n = (VNoise(float2(px) / (sz * 24.0f) + t * 0.37f) * 0.65f + VNoise(float2(px) / (sz * 8.0f) - t * 0.21f) * 0.35f).xxx;
+    else n = HasTex(0) ? gT0.SampleLevel(sWrap, float2(px) / (256.0f * sz) + t * float2(0.13f, 0.07f), 0).rgb : float3(0.5f, 0.5f, 0.5f);
+    const float a = P(OFX_NOISE_AMOUNT);
+    const int   bm = (int)(P(OFX_NOISE_BLEND) + 0.5f);
+    if (bm == 1) return c * (1.0f + (n - 0.5f) * 2.0f * a);
+    if (bm == 2) return lerp(c, n, a);
+    return c + (n - 0.5f) * 2.0f * a;
+}
+
+float3 Grain(float3 c, int2 px)
+{
+    const float  sz = max(P(OFX_GRAIN_SIZE), 1.0f);
+    const float  t = floor(misc.x * P(OFX_GRAIN_SPEED));
+    const float3 n3 = Hash32(floor(float2(px) / sz) + t * float2(37.1f, 17.3f));
+    float3 n = lerp(n3.xxx, n3, P(OFX_GRAIN_COLOR));
+    if (HasTex(0) && P(OFX_GRAIN_TEX) > 0.001f)
+    {
+        const float2 tuv = float2(px) / (256.0f * sz) + Hash12(float2(t, 1.7f)) * float2(1.0f, 0.37f);
+        n = lerp(n, gT0.SampleLevel(sWrap, tuv, 0).rgb, P(OFX_GRAIN_TEX));
+    }
+    const float resp = lerp(1.0f, 1.0f - smoothstep(0.25f, 1.0f, Luma(c)), P(OFX_GRAIN_LUMA));   // grain lives in the darks
+    return c + (n - 0.5f) * 2.0f * P(OFX_GRAIN_AMOUNT) * resp;
+}
+
+float4 FxPS(float4 sp : SV_POSITION) : SV_TARGET
+{
+    const int2   px = int2(sp.xy);
+    const float2 uv = sp.xy / cam2.zw;
+    const float3 orig = gScene.Load(int3(px, 0)).rgb;
+    const float  w = P(OFX_WEIGHT) * ScopeMask(px);
+    if (w <= 0.001f) return float4(orig, 1.0f);
+
+    float3 c = Fetch(On(FX_DISTORT) ? Distort(uv) : uv);
+    if (On(FX_GRADE))    c = Grade(c);
+    if (On(FX_SEPIA))    c = lerp(c, Sepia(c), P(OFX_SEPIA_AMOUNT));
+    if (On(FX_GRAY))     c = lerp(c, Luma(c).xxx, P(OFX_GRAY_AMOUNT));
+    if (On(FX_INFRARED)) c = lerp(c, Infrared(c), P(OFX_IR_AMOUNT));
+    if (On(FX_NIGHT))    c = lerp(c, NightVision(c, uv, px), P(OFX_NV_AMOUNT));
+    if (On(FX_BASE))     c = BaseColor(c, uv);
+    if (On(FX_VIGNETTE)) c = Vignette(c, uv);
+    if (On(FX_GLARE))    c += Glare(uv);
+    if (On(FX_NOISE))    c = NoiseFx(c, px, uv);
+    if (On(FX_GRAIN))    c = Grain(c, px);
+    return float4(lerp(orig, max(c, 0.0f), w), 1.0f);
+}
+)HLSL";
+
+// "#define OFX_<name> <index>" for every parameter, generated from the same table as the C++ enum
+static std::string FxDefines()
+{
+    std::string s;
+    int i = 0;
+#define X(n, d, lo, hi) s += "#define OFX_" #n " " + std::to_string(i++) + "\n";
+    GHOST_OFX_PARAMS(X)
+#undef X
+        s += "#define OFX_VEC4S " + std::to_string(GHOST_VOL_PARAMS / 4) + "\n";
+    return s;
+}
+
+static void InitOverlayFx(ID3D12Device* dev, GhostPost& t)
+{
+    t.fxReady = false;
+
+    D3D12_DESCRIPTOR_RANGE range = {};
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range.NumDescriptors = 6;                                  // depth, scene copy, 4 textures
+    range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rp[0].Descriptor.ShaderRegister = 0;
+    rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[1].DescriptorTable.NumDescriptorRanges = 1;
+    rp[1].DescriptorTable.pDescriptorRanges = &range;
+    rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_STATIC_SAMPLER_DESC samp[2] = { LinearClampSampler(), LinearClampSampler() };
+    samp[1].AddressU = samp[1].AddressV = samp[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    samp[1].ShaderRegister = 1;
+
+    D3D12_ROOT_SIGNATURE_DESC rsd = {};
+    rsd.NumParameters = 2;
+    rsd.pParameters = rp;
+    rsd.NumStaticSamplers = 2;
+    rsd.pStaticSamplers = samp;
+    ComPtr<ID3DBlob> blob, err;
+    if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
+        FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&t.fxRootSig))))
+        return;
+
+    const std::string src = FxDefines() + kOverlayFxHLSL_A + kOverlayFxHLSL_B;
+    ComPtr<ID3DBlob> vs, ps;
+    if (!CompilePost(src.c_str(), "FxVS", "vs_5_1", &vs) || !CompilePost(src.c_str(), "FxPS", "ps_5_1", &ps))
+    {
+        OutputDebugStringA("[GhostX] Overlay FX shader failed to compile: Overlay Filter FX is disabled.\n");
+        return;
+    }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+    d.pRootSignature = t.fxRootSig.Get();
+    d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    d.InputLayout = { nullptr, 0 };
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.NumRenderTargets = 1;
+    d.RTVFormats[0] = GHOST_DATA_FORMAT;
+    d.SampleDesc.Count = 1;
+    d.SampleMask = UINT_MAX;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.RasterizerState.DepthClipEnable = TRUE;
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    d.DepthStencilState.DepthEnable = FALSE;
+    d.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    if (FAILED(dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&t.fxPso)))) return;
+
+    D3D12_DESCRIPTOR_HEAP_DESC sh = {};
+    sh.NumDescriptors = GHOST_MAX_SURFACES * GHOST_FX_MAX_PASSES * 6;
+    sh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    sh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(dev->CreateDescriptorHeap(&sh, IID_PPV_ARGS(&t.fxSrvHeap)))) return;
+    t.fxSrvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = (UINT64)GHOST_FX_CB_STRIDE * GHOST_MAX_SURFACES * GHOST_FX_MAX_PASSES;
+    rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&t.fxCB)))) return;
+    D3D12_RANGE rr = { 0, 0 };
+    if (FAILED(t.fxCB->Map(0, &rr, &t.fxCBMapped)) || !t.fxCBMapped) return;
+    t.fxReady = true;
+}
 
 // ============================================================
 //  Lifecycle
@@ -791,7 +1228,7 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
         rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         rp[1].Constants.ShaderRegister = 0;
-        rp[1].Constants.Num32BitValues = 8;
+        rp[1].Constants.Num32BitValues = 12;
         rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
@@ -858,13 +1295,13 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
     tm.pRootSignature = t.rootSig.Get();
     tm.VS = { tmVS->GetBufferPointer(), tmVS->GetBufferSize() };
     tm.PS = { tmPS->GetBufferPointer(), tmPS->GetBufferSize() };
-    tm.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    tm.RTVFormats[0] = GhostFmt().display;
     if (FAILED(dev->CreateGraphicsPipelineState(&tm, IID_PPV_ARGS(&t.tonemapPso)))) return GHOST_FAIL;
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC bl = d;                         // bloom chain targets are float
     bl.pRootSignature = t.bloomRootSig.Get();
     bl.VS = { bVS->GetBufferPointer(), bVS->GetBufferSize() };
-    bl.RTVFormats[0] = GHOST_HDR_FORMAT;
+    bl.RTVFormats[0] = GHOST_DATA_FORMAT;
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pre = bl;
     pre.PS = { bPre->GetBufferPointer(), bPre->GetBufferSize() };
@@ -900,6 +1337,7 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
     InitSsao(dev, t);                                          // optional: a failure only disables SSAO
     InitSsr(dev, t);                                           // optional: a failure only disables SSR
     InitSsgi(dev, t);                                          // optional: a failure only disables SSGI
+    InitOverlayFx(dev, t);                                     // optional: a failure only disables Overlay Filter FX
     t.ready = true;
     return GHOST_OK;
 }
@@ -934,6 +1372,10 @@ void GhostPost_Shutdown(GhostPost& t)
     t.bloomRootSig.Reset();
     t.rtvHeap.Reset();
     t.srvHeap.Reset();
+    if (t.fxCB && t.fxCBMapped) t.fxCB->Unmap(0, nullptr);
+    t.fxCBMapped = nullptr;
+    t.fxCB.Reset(); t.fxPso.Reset(); t.fxRootSig.Reset(); t.fxSrvHeap.Reset();
+    t.fxReady = false;
     t.ready = false;
     t.ssaoPso.Reset(); t.ssaoBlurPso.Reset(); t.ssaoCompPso.Reset();
     t.ssaoRootSig.Reset(); t.ssaoRtvHeap.Reset(); t.ssaoSrvHeap.Reset();
@@ -943,6 +1385,7 @@ void GhostPost_Shutdown(GhostPost& t)
     t.ssgiGatherPso.Reset(); t.ssgiBlurPso.Reset(); t.ssgiCompPso.Reset();
     t.ssgiRootSig.Reset(); t.ssgiRtvHeap.Reset(); t.ssgiSrvHeap.Reset();
     t.ssgiReady = false;
+
 }
 
 GhostResult GhostPost_Ensure(IGhostRHI* rhi, GhostPost& t, int id, unsigned int w, unsigned int h)
@@ -961,7 +1404,7 @@ GhostResult GhostPost_Ensure(IGhostRHI* rhi, GhostPost& t, int id, unsigned int 
     rd.Height = h;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
-    rd.Format = GHOST_HDR_FORMAT;
+    rd.Format = GHOST_DATA_FORMAT;
     rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -974,7 +1417,7 @@ GhostResult GhostPost_Ensure(IGhostRHI* rhi, GhostPost& t, int id, unsigned int 
         return GHOST_FAIL;
 
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
-    sv.Format = GHOST_HDR_FORMAT;
+    sv.Format = GHOST_DATA_FORMAT;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sv.Texture2D.MipLevels = 1;
@@ -998,7 +1441,7 @@ GhostResult GhostPost_Ensure(IGhostRHI* rhi, GhostPost& t, int id, unsigned int 
     for (unsigned int m = 0; m < levels; m++)
     {
         D3D12_RENDER_TARGET_VIEW_DESC rv = {};
-        rv.Format = GHOST_HDR_FORMAT;
+        rv.Format = GHOST_DATA_FORMAT;
         rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
         rv.Texture2D.MipSlice = m;
         dev->CreateRenderTargetView(bc.Get(), &rv, PostHandle(t.rtvHeap.Get(), base + 1 + m, t.rtvInc));
@@ -1166,9 +1609,11 @@ void GhostPost_Tonemap(IGhostRHI* rhi, GhostPost& t, int id, D3D12_CPU_DESCRIPTO
     cmd->SetGraphicsRootDescriptorTable(0, tbl);
 
     const float bi = s.bloomIntensity;
-    const float k[8] = { exp2f(s.exposureEV), (float)s.toneMode, s.whitePoint, t.bloomValid[id] ? 1.0f : 0.0f,
-                         s.bloomTint[0] * bi, s.bloomTint[1] * bi, s.bloomTint[2] * bi, 0.0f };
-    cmd->SetGraphicsRoot32BitConstants(1, 8, k, 0);
+    const GhostFormats& F = GhostFmt();
+    const float k[12] = { exp2f(s.exposureEV), (float)s.toneMode, s.whitePoint, t.bloomValid[id] ? 1.0f : 0.0f,
+                          s.bloomTint[0] * bi, s.bloomTint[1] * bi, s.bloomTint[2] * bi, (float)(int)F.mode,
+                          F.paperWhite, F.peakNits, 0.0f, 0.0f };
+    cmd->SetGraphicsRoot32BitConstants(1, 12, k, 0);
 
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->DrawInstanced(3, 1, 0, 0);
@@ -1190,7 +1635,7 @@ static GhostResult EnsureFogCopy(IGhostRHI* rhi, GhostPost& t, int id, unsigned 
     rd.Height = h;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
-    rd.Format = GHOST_HDR_FORMAT;
+    rd.Format = GHOST_DATA_FORMAT;
     rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     return FAILED(rhi->GetDevice()->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
@@ -1282,7 +1727,7 @@ void GhostPost_SSAO(IGhostRHI* rhi, GhostPost& t, int id, ID3D12Resource* color,
     sv.Texture2D.MipLevels = 1;
     sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
     dev->CreateShaderResourceView(depth, &sv, PostHandle(t.ssaoSrvHeap.Get(), sb + 0, t.ssaoSrvInc));
-    sv.Format = GHOST_HDR_FORMAT;
+    sv.Format = GHOST_DATA_FORMAT;
     dev->CreateShaderResourceView(cp, &sv, PostHandle(t.ssaoSrvHeap.Get(), sb + 1, t.ssaoSrvInc));
 
     auto gpu = [&](unsigned int slot)
@@ -1390,7 +1835,7 @@ void GhostPost_SSRUpdateTargets(IGhostRHI* rhi, GhostPost& t, int id, bool wante
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
     ComPtr<ID3D12Resource> c, d;
-    rd.Format = GHOST_HDR_FORMAT;                              // same description as the 1x HDR target (CopyResource needs a match)
+    rd.Format = GHOST_DATA_FORMAT;
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&c)))) return;
     rd.Format = DXGI_FORMAT_R32_FLOAT;
@@ -1416,7 +1861,7 @@ void GhostPost_SSRBind(IGhostRHI* rhi, GhostPipeline* p, GhostPost& t, int id)
     sv.Texture2D.MipLevels = 1;
     D3D12_CPU_DESCRIPTOR_HANDLE h = p->cbvHeap->GetCPUDescriptorHandleForHeapStart();
     h.ptr += (SIZE_T)GHOST_SSR_SRV_BASE * p->srvIncrement;
-    sv.Format = GHOST_HDR_FORMAT;
+    sv.Format = GHOST_DATA_FORMAT;
     dev->CreateShaderResourceView(has ? t.ssrColor[id].Get() : nullptr, &sv, h);
     h.ptr += p->srvIncrement;
     sv.Format = DXGI_FORMAT_R32_FLOAT;
@@ -1498,7 +1943,7 @@ static GhostResult EnsureSsgiTargets(IGhostRHI* rhi, GhostPost& t, int id, unsig
     rd.Height = hh;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
-    rd.Format = GHOST_HDR_FORMAT;
+    rd.Format = GHOST_DATA_FORMAT;
     rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -1511,7 +1956,7 @@ static GhostResult EnsureSsgiTargets(IGhostRHI* rhi, GhostPost& t, int id, unsig
 
     const unsigned int rb = (unsigned int)id * 4, sb = (unsigned int)id * 6;
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
-    sv.Format = GHOST_HDR_FORMAT;
+    sv.Format = GHOST_DATA_FORMAT;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sv.Texture2D.MipLevels = 1;
@@ -1549,7 +1994,9 @@ void GhostPost_SSGI(IGhostRHI* rhi, GhostPost& t, int id, ID3D12Resource* color,
     sv.Texture2D.MipLevels = 1;
     sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
     dev->CreateShaderResourceView(depth, &sv, PostHandle(t.ssgiSrvHeap.Get(), sb + 0, t.ssgiSrvInc));
-    sv.Format = GHOST_HDR_FORMAT;
+    //GHOST_DATA_FORMAT
+
+    sv.Format = GHOST_DATA_FORMAT;
     dev->CreateShaderResourceView(cp, &sv, PostHandle(t.ssgiSrvHeap.Get(), sb + 1, t.ssgiSrvInc));
 
     auto gpu = [&](unsigned int slot)
@@ -1629,4 +2076,86 @@ void GhostPost_SSGI(IGhostRHI* rhi, GhostPost& t, int id, ID3D12Resource* color,
     memcpy(t.ssgiPrevVP[id], f.vp, sizeof(float) * 16);
     t.ssgiRead[id] = wr;
     t.ssgiHave[id] = true;
+}
+
+
+// ============================================================
+//  Overlay Filter FX: one full-screen pass per job. Each pass copies the scene, then draws the filtered copy over it.
+// ============================================================
+void GhostPost_Overlay(IGhostRHI* rhi, GhostPipeline* p, GhostPost& t, int id, ID3D12Resource* color,
+    D3D12_CPU_DESCRIPTOR_HANDLE colorRTV, ID3D12Resource* depth, unsigned int w, unsigned int h,
+    const GhostFxJob* jobs, int count)
+{
+    if (!t.ready || !t.fxReady || !p || !color || !depth || !jobs || count <= 0 || id < 0 || id >= GHOST_MAX_SURFACES) return;
+    if (count > (int)GHOST_FX_MAX_PASSES) count = (int)GHOST_FX_MAX_PASSES;
+    if (EnsureFogCopy(rhi, t, id, w, h) != GHOST_OK) return;
+
+    ID3D12Device* dev = rhi->GetDevice();
+    auto* cmd = rhi->GetCmdList();
+    ID3D12Resource* cp = t.fogCopy[id].Get();
+
+    D3D12_RESOURCE_BARRIER dbar = PostTrans(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    cmd->ResourceBarrier(1, &dbar);
+
+    for (int k = 0; k < count; k++)
+    {
+        const GhostFxJob& j = jobs[k];
+        const unsigned int slot = (unsigned int)id * GHOST_FX_MAX_PASSES + (unsigned int)k;   // every pass has its own descriptors and CB slot
+        const unsigned int sb = slot * 6;
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        dev->CreateShaderResourceView(depth, &sv, PostHandle(t.fxSrvHeap.Get(), sb + 0, t.fxSrvInc));
+        sv.Format = GHOST_DATA_FORMAT;
+        dev->CreateShaderResourceView(cp, &sv, PostHandle(t.fxSrvHeap.Get(), sb + 1, t.fxSrvInc));
+        for (int s = 0; s < 4; s++)                              // the four optional textures (linear view), null descriptor when unused
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC tv = {};
+            tv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            tv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            tv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            tv.Texture2D.MipLevels = 1;
+            ID3D12Resource* res = nullptr;
+            const int ti = j.tex[s];
+            if (ti > 0 && ti < (int)p->textureCount && p->textures[ti])
+            {
+                res = p->textures[ti].Get();
+                tv.Texture2D.MipLevels = res->GetDesc().MipLevels;
+            }
+            dev->CreateShaderResourceView(res, &tv, PostHandle(t.fxSrvHeap.Get(), sb + 2 + (unsigned int)s, t.fxSrvInc));
+        }
+        memcpy((char*)t.fxCBMapped + (size_t)slot * GHOST_FX_CB_STRIDE, &j.cb, sizeof(GhostFxCB));
+
+        D3D12_RESOURCE_BARRIER bar[2];                           // copy the scene so this pass can read it while writing over it
+        bar[0] = PostTrans(color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        bar[1] = PostTrans(cp, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->ResourceBarrier(2, bar);
+        cmd->CopyResource(cp, color);
+        bar[0] = PostTrans(color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        bar[1] = PostTrans(cp, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cmd->ResourceBarrier(2, bar);
+
+        cmd->OMSetRenderTargets(1, &colorRTV, FALSE, nullptr);
+        D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+        D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
+        cmd->RSSetViewports(1, &vp);
+        cmd->RSSetScissorRects(1, &sc);
+
+        ID3D12DescriptorHeap* heaps[] = { t.fxSrvHeap.Get() };
+        cmd->SetDescriptorHeaps(1, heaps);
+        cmd->SetPipelineState(t.fxPso.Get());
+        cmd->SetGraphicsRootSignature(t.fxRootSig.Get());
+        cmd->SetGraphicsRootConstantBufferView(0, t.fxCB->GetGPUVirtualAddress() + (UINT64)slot * GHOST_FX_CB_STRIDE);
+        D3D12_GPU_DESCRIPTOR_HANDLE g = t.fxSrvHeap->GetGPUDescriptorHandleForHeapStart();
+        g.ptr += (UINT64)sb * t.fxSrvInc;
+        cmd->SetGraphicsRootDescriptorTable(1, g);
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd->DrawInstanced(3, 1, 0, 0);
+    }
+
+    dbar = PostTrans(depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    cmd->ResourceBarrier(1, &dbar);
 }

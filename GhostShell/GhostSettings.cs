@@ -28,6 +28,10 @@ namespace GhostShell
         public int UiPreview { get; set; } = 1;        // UI Designer preview size (index into its list)
         public string Video { get; set; } = "";     // "resW,resH,displayMode,scaleFilter,fit" (editor)
 
+        public int ColorMode { get; set; } = 0;       // 0 SDR, 1 HDR10, 2 scRGB
+        public int ScenePrecise { get; set; } = 0;    // 0 fast (11-bit float), 1 precise (16-bit float)
+        public float PaperWhite { get; set; } = 200f; // nits, HDR modes
+
     }
 
     internal static class GhostSettings

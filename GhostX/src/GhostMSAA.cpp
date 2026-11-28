@@ -19,7 +19,7 @@ GhostResult GhostMSAA_Init(IGhostRHI* rhi, GhostMSAA& m)
     m.maxSamples = 1;
     const unsigned int tryList[3] = { 8, 4, 2 };
     for (unsigned int n : tryList)
-        if (SupportsSamples(device, GHOST_MSAA_COLOR_FORMAT, n) && SupportsSamples(device, GHOST_MSAA_DEPTH_FORMAT, n))
+        if (SupportsSamples(device, GHOST_DATA_FORMAT, n) && SupportsSamples(device, GHOST_MSAA_DEPTH_FORMAT, n))
         {
             m.maxSamples = n;
             break;
@@ -183,7 +183,7 @@ GhostResult GhostMSAA_Ensure(IGhostRHI* rhi, GhostMSAA& m, int id, unsigned int 
 
     // ---- color ----
     ComPtr<ID3D12Resource> c, d;
-    rd.Format = GHOST_MSAA_COLOR_FORMAT;
+    rd.Format = GHOST_DATA_FORMAT;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
         D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&c))))
@@ -202,7 +202,7 @@ GhostResult GhostMSAA_Ensure(IGhostRHI* rhi, GhostMSAA& m, int id, unsigned int 
 
     // ---- views ----
     D3D12_RENDER_TARGET_VIEW_DESC rv = {};
-    rv.Format = GHOST_MSAA_COLOR_FORMAT;
+    rv.Format = GHOST_DATA_FORMAT;
     rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
     D3D12_CPU_DESCRIPTOR_HANDLE rh = m.rtvHeap->GetCPUDescriptorHandleForHeapStart();
     rh.ptr += (SIZE_T)id * m.rtvInc;
@@ -277,7 +277,7 @@ void GhostMSAA_End(IGhostRHI* rhi, GhostPipeline* p, GhostMSAA& m, int id, ID3D1
     b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RESOLVE_DEST;
     cmd->ResourceBarrier(2, b);
 
-    cmd->ResolveSubresource(dst, 0, m.color[id].Get(), 0, GHOST_MSAA_COLOR_FORMAT);
+    cmd->ResolveSubresource(dst, 0, m.color[id].Get(), 0, GHOST_DATA_FORMAT);
 
     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;

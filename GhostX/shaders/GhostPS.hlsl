@@ -60,6 +60,7 @@ cbuffer SceneBuffer : register(b1)
     float4 ssrC;            // previous frame's p00, p11, p02, p12
     float4 ssrD;            // previous frame's p22, p23, width, height
     float4 ssrView[3];      // previous frame's view matrix, rows 0..2 (xyz axis, w translation)
+    float4 outP;
 };
 
 Texture2D    gTexture : register(t0);
@@ -875,6 +876,27 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
     //   return float4(pow(saturate(color), 1.0f / 2.2f) * splatW, outA);
 }
 
+static const float3x3 M709to2020 = {
+    0.6274040, 0.3292820, 0.0433136,
+    0.0690970, 0.9195400, 0.0113612,
+    0.0163916, 0.0880132, 0.8955950 };
+
+float3 PQEncode(float3 nits)
+{
+    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    float3 y = pow(saturate(nits / 10000.0f), m1);
+    return pow((c1 + c2 * y) / (1.0f + c3 * y), m2);
+}
+
+float3 HdrFromDisplay(float3 enc)            // gamma-2.2 display colour -> what the swap chain expects
+{
+    int m = (int)(outP.x + 0.5f);
+    if (m == 0) return enc;
+    float3 lin = pow(max(enc, 0.0f), 2.2f);
+    if (m == 2) return lin * (outP.y / 80.0f);
+    return PQEncode(mul(M709to2020, lin) * outP.y);
+}
+
 // ---------------- Icons ----------------
 struct IconPSInput
 {
@@ -947,7 +969,7 @@ float4 IconPS(IconPSInput input) : SV_TARGET
     float3 col = input.color.rgb;
     if (state == 1) col = lerp(col, float3(1, 1, 1), 0.45f);   // hover
     if (ring)       col = float3(1.0f, 0.62f, 0.1f);           // selected
-    return float4(col, 1.0f);
+    return float4(HdrFromDisplay(col), 1.0f);
 }
 
 // ---------------- Blit ----------------
@@ -979,7 +1001,7 @@ float4 UIPS(UIPSInput input) : SV_TARGET
 {
     // Always mip 0: UI text and icons never need the smaller mips, and those bleed neighbouring glyph cells together
     float4 t = gTexture.SampleLevel(sLinClamp, input.uv, 0);
-    return float4(pow(saturate(t.rgb), 1.0f / 2.2f) * input.color.rgb, t.a * input.color.a);
+return float4(HdrFromDisplay(pow(saturate(t.rgb), 1.0f / 2.2f) * input.color.rgb), t.a * input.color.a);
 }
 
 // ---------------- Sky ----------------

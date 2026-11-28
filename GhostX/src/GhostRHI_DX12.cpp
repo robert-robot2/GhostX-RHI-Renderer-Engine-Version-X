@@ -11,6 +11,59 @@
 #include <vector> 
 #include <algorithm>
 
+
+
+// A fresh factory every time: a long-lived one caches display info and goes stale when HDR is toggled (that is what IsCurrent() is for)
+static bool MonitorIsHDR(HWND hwnd, float& peakNits)
+{
+    ComPtr<IDXGIFactory1> f;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return false;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    ComPtr<IDXGIAdapter1> a;
+    for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++)
+    {
+        ComPtr<IDXGIOutput> o;
+        for (UINT j = 0; a->EnumOutputs(j, &o) != DXGI_ERROR_NOT_FOUND; j++)
+        {
+            ComPtr<IDXGIOutput6> o6;
+            DXGI_OUTPUT_DESC1 d = {};
+            if (SUCCEEDED(o.As(&o6)) && SUCCEEDED(o6->GetDesc1(&d)) && d.Monitor == mon)
+            {
+                peakNits = d.MaxLuminance;
+                return d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;   // Windows "Use HDR" is on
+            }
+        }
+    }
+    return false;
+}
+
+static void PickDisplayFormat(HWND hwnd)
+{
+    GhostFormats& F = GhostFmt();
+    float nits = 0.0f;
+    F.hdrDisplay = MonitorIsHDR(hwnd, nits);
+    F.mode = (F.requested != GhostColorMode::SDR && F.hdrDisplay) ? F.requested : GhostColorMode::SDR;
+    F.peakNits = nits >= 300.0f ? nits : 1000.0f;
+    switch (F.mode)
+    {
+    case GhostColorMode::HDR10: F.display = DXGI_FORMAT_R10G10B10A2_UNORM;
+        F.colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; break;
+    case GhostColorMode::ScRGB: F.display = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        F.colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709; break;
+    default:                    F.display = DXGI_FORMAT_R8G8B8A8_UNORM;
+        F.colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709; break;
+    }
+}
+
+static void ApplyColorSpace(IDXGISwapChain3* sc)
+{
+    UINT support = 0;
+    if (sc && SUCCEEDED(sc->CheckColorSpaceSupport(GhostFmt().colorSpace, &support)) &&
+        (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+        sc->SetColorSpace1(GhostFmt().colorSpace);
+}
+
+
 // ============================================================
 //  Factory
 // ============================================================
@@ -47,6 +100,7 @@ GhostResult GhostRHI_DX12::Init(HWND hwnd, unsigned int width, unsigned int heig
     m_hwnd = hwnd;
     m_width = width;
     m_height = height;
+    PickDisplayFormat(hwnd);
 
     // ---- Device ----
     if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0,
@@ -67,7 +121,7 @@ GhostResult GhostRHI_DX12::Init(HWND hwnd, unsigned int width, unsigned int heig
     scd.BufferCount = FRAME_COUNT;
     scd.Width = width;
     scd.Height = height;
-    scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.Format = GhostFmt().display;
     scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scd.SampleDesc.Count = 1;
@@ -76,6 +130,7 @@ GhostResult GhostRHI_DX12::Init(HWND hwnd, unsigned int width, unsigned int heig
     factory->CreateSwapChainForHwnd(
         m_cmdQueue.Get(), hwnd, &scd, nullptr, nullptr, &sc1);
     sc1.As(&m_swapChain);
+    ApplyColorSpace(m_swapChain.Get());
     m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
 
     // ---- RTV Heap ----
@@ -112,7 +167,7 @@ GhostResult GhostRHI_DX12::Init(HWND hwnd, unsigned int width, unsigned int heig
 
     m_swapChain->ResizeBuffers(
         FRAME_COUNT, m_width, m_height,
-        DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        GhostFmt().display, 0);
     m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
 
     RebuildRTVs();
@@ -214,7 +269,7 @@ void GhostRHI_DX12::Resize(unsigned int width, unsigned int height)
 
     m_swapChain->ResizeBuffers(
         FRAME_COUNT, width, height,
-        DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        GhostFmt().display, 0);
 
     m_width = width;
     m_height = height;
@@ -417,7 +472,7 @@ bool GhostRHI_DX12::MakeSwapChain(HWND hwnd, unsigned int w, unsigned int h,
     scd.BufferCount = FRAME_COUNT;
     scd.Width = w;
     scd.Height = h;
-    scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.Format = GhostFmt().display;
     scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scd.SampleDesc.Count = 1;
@@ -425,7 +480,9 @@ bool GhostRHI_DX12::MakeSwapChain(HWND hwnd, unsigned int w, unsigned int h,
     ComPtr<IDXGISwapChain1> sc1;
     if (FAILED(factory->CreateSwapChainForHwnd(m_cmdQueue.Get(), hwnd, &scd, nullptr, nullptr, &sc1)))
         return false;
-    return SUCCEEDED(sc1.As(&out));
+    if (FAILED(sc1.As(&out))) return false;
+    ApplyColorSpace(out.Get());
+    return true;
 }
 
 int GhostRHI_DX12::CreateSurface(HWND hwnd, unsigned int width, unsigned int height)

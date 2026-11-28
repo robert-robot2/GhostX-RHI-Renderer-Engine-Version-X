@@ -13,6 +13,25 @@ struct GhostSsgiFrame
     float vp[16];                       // proj * view (clean): becomes next frame's "previous"
 };
 
+// ---- Overlay Filter FX ----
+constexpr unsigned int GHOST_FX_MAX_PASSES = 4;         // active overlays per viewport
+constexpr unsigned int GHOST_FX_CB_STRIDE = 1024;
+
+struct GhostFxCB                                        // mirrors cbuffer FxCB in the overlay shader
+{
+    float cam[4];       // p00 p11 p02 p12 (the matrix the scene was drawn with)
+    float cam2[4];      // p22 p23 width height
+    float misc[4];      // x time, y unused, z aspect, w bit mask of the textures that are present
+    float row0[4], row1[4], row2[4];   // view space -> box space (Object / Landscape scope)
+    float bctr[4];      // xyz box centre, w feather
+    float bhalf[4];     // xyz box half size, w mask mode (0 = everywhere, 1 = box)
+    float sun[4];       // xy sun uv, z visibility
+    float sunCol[4];
+    float prm[GHOST_VOL_PARAMS];                        // the volume's p[], copied as is
+};
+static_assert(sizeof(GhostFxCB) % 16 == 0 && sizeof(GhostFxCB) <= GHOST_FX_CB_STRIDE, "GhostFxCB layout");
+struct GhostFxJob { GhostFxCB cb; int tex[4]; };
+
 struct GhostPost
 {
     bool ready = false;
@@ -63,6 +82,15 @@ struct GhostPost
     int                          ssgiRead[GHOST_MAX_SURFACES] = {};        // which of ssgiT holds the latest result
     bool                         ssgiHave[GHOST_MAX_SURFACES] = {};        // the history holds a finished frame
     float                        ssgiPrevVP[GHOST_MAX_SURFACES][16] = {};
+
+    // ---- Overlay Filter FX (optional: fxReady stays false if the shader fails) ----
+    bool                         fxReady = false;
+    ComPtr<ID3D12RootSignature>  fxRootSig;
+    ComPtr<ID3D12PipelineState>  fxPso;
+    ComPtr<ID3D12DescriptorHeap> fxSrvHeap;                    // per surface and pass: [depth, scene copy, tex0..tex3]
+    unsigned int                 fxSrvInc = 0;
+    ComPtr<ID3D12Resource>       fxCB;                         // one constant buffer slot per surface and pass
+    void* fxCBMapped = nullptr;
 };
 
 GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t);
@@ -121,3 +149,9 @@ void GhostPost_SSGI(IGhostRHI* rhi, GhostPost& t, int id, ID3D12Resource* color,
     const GhostSsgiFrame& f, float noiseOffset);
 
 inline void GhostPost_SSGIReset(GhostPost& t) { for (int i = 0; i < GHOST_MAX_SURFACES; i++) t.ssgiHave[i] = false; }
+
+// Overlay Filter FX. Same contract as GhostPost_Fog: color is in RENDER_TARGET state (copied per pass, then drawn over),
+// depth is typeless D24S8 in DEPTH_WRITE. Everything is returned to the same states.
+void GhostPost_Overlay(IGhostRHI* rhi, GhostPipeline* p, GhostPost& t, int id, ID3D12Resource* color,
+    D3D12_CPU_DESCRIPTOR_HANDLE colorRTV, ID3D12Resource* depth, unsigned int w, unsigned int h,
+    const GhostFxJob* jobs, int count);

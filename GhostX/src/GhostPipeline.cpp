@@ -993,7 +993,7 @@ static GhostResult BuildFoliageScenePSO(ID3D12Device* device, GhostPipeline* p, 
     d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
     d.InputLayout = { kFoliLayout, 6 };
     d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    d.RTVFormats[0] = GHOST_HDR_FORMAT;
+    d.RTVFormats[0] = GHOST_DATA_FORMAT;
     d.NumRenderTargets = 1;
     d.SampleDesc.Count = samples < 1 ? 1 : samples;
     d.SampleMask = UINT_MAX;
@@ -1342,7 +1342,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
     psoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
     psoDesc.InputLayout = { layout, 4 }; 
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    psoDesc.RTVFormats[0] = GHOST_HDR_FORMAT;          // was DXGI_FORMAT_R8G8B8A8_UNORM. pso, blendPso, addPso and skyPso derive from this
+    psoDesc.RTVFormats[0] = GHOST_DATA_FORMAT;          // was DXGI_FORMAT_R8G8B8A8_UNORM. pso, blendPso, addPso and skyPso derive from this
     /*
     psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     */
@@ -1413,7 +1413,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
     blitDesc.DepthStencilState.DepthEnable = FALSE;
     blitDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     blitDesc.DSVFormat = DXGI_FORMAT_UNKNOWN;
-    blitDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    blitDesc.RTVFormats[0] = GhostFmt().display;
 
     if (FAILED(device->CreateGraphicsPipelineState(&blitDesc, IID_PPV_ARGS(&p->blitPso))))
     {
@@ -1439,7 +1439,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
     uiDesc.VS = { uvs->GetBufferPointer(), uvs->GetBufferSize() };
     uiDesc.PS = { ups->GetBufferPointer(), ups->GetBufferSize() };
     uiDesc.InputLayout = { uiLayout, 3 };
-    uiDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;         // the two overlay PSOs derive from uiDesc
+    uiDesc.RTVFormats[0] = GhostFmt().display;
     uiDesc.DepthStencilState.DepthEnable = FALSE;
     uiDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     D3D12_RENDER_TARGET_BLEND_DESC& bl = uiDesc.BlendState.RenderTarget[0];
@@ -1566,7 +1566,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
     iconDesc.VS = { ivs->GetBufferPointer(), ivs->GetBufferSize() };
     iconDesc.PS = { ips->GetBufferPointer(), ips->GetBufferSize() };
     iconDesc.InputLayout = { nullptr, 0 };
-    iconDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    iconDesc.RTVFormats[0] = GhostFmt().display;
     iconDesc.DepthStencilState.DepthEnable = FALSE;
     iconDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
 
@@ -1648,7 +1648,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
     }
     {   // probe slots: null cube descriptors, so the shadow/probe table is always fully valid
         D3D12_SHADER_RESOURCE_VIEW_DESC cd = {};
-        cd.Format = GHOST_HDR_FORMAT;
+        cd.Format = GHOST_DATA_FORMAT;
         cd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
         cd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         cd.TextureCube.MipLevels = 1;
@@ -1658,7 +1658,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
     }
     {   // the two fog slots: null 2D descriptors until the fog pass writes them
         D3D12_SHADER_RESOURCE_VIEW_DESC nd = {};
-        nd.Format = GHOST_HDR_FORMAT;
+        nd.Format = GHOST_DATA_FORMAT;
         nd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         nd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         nd.Texture2D.MipLevels = 1;
@@ -1673,7 +1673,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
         nd.Texture2D.MipLevels = 1;
         D3D12_CPU_DESCRIPTOR_HANDLE sh = p->cbvHeap->GetCPUDescriptorHandleForHeapStart();
         sh.ptr += (SIZE_T)GHOST_SSR_SRV_BASE * p->srvIncrement;
-        nd.Format = GHOST_HDR_FORMAT;
+        nd.Format = GHOST_DATA_FORMAT;
         device->CreateShaderResourceView(nullptr, &nd, sh);
         sh.ptr += p->srvIncrement;
         nd.Format = DXGI_FORMAT_R32_FLOAT;
@@ -2031,7 +2031,7 @@ GhostResult GhostEnsureOffscreen(IGhostRHI* rhi, GhostPipeline* p, int id, unsig
     rd.Height = h;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
-    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rd.Format = GhostFmt().display;
     rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -2260,7 +2260,7 @@ void GhostDrawFog(IGhostRHI* rhi, GhostPipeline* p, ID3D12Resource* sceneCopy, I
     sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
     device->CreateShaderResourceView(depth, &sv, hd);
     hd.ptr += p->srvIncrement;
-    sv.Format = GHOST_HDR_FORMAT;
+    sv.Format = GHOST_DATA_FORMAT;
     device->CreateShaderResourceView(sceneCopy, &sv, hd);
 
     D3D12_RESOURCE_BARRIER b = {};
@@ -2456,7 +2456,7 @@ GhostResult GhostRebuildScenePSOs(IGhostRHI* rhi, GhostPipeline* p, unsigned int
     base.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
     base.InputLayout = { layout, 4 };
     base.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    base.RTVFormats[0] = GHOST_HDR_FORMAT;
+    base.RTVFormats[0] = GHOST_DATA_FORMAT;
     base.NumRenderTargets = 1;
     base.SampleDesc.Count = sampleCount;
     base.SampleDesc.Quality = 0;

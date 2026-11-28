@@ -107,7 +107,7 @@ inline bool GhostMaterial_Equal(const GhostMaterial& a, const GhostMaterial& b)
 // ============================================================
 //  Mesh registry: built-ins first (ids 0..GHOST_MESH_COUNT-1), imported models after
 // ============================================================
-constexpr int GHOST_MAX_MESHES = 64;
+constexpr int GHOST_MAX_MESHES = 128;
 
 // A face (material slot) is a contiguous range of the mesh's index buffer
 struct GhostFaceDef { std::string name; unsigned int firstIndex = 0, indexCount = 0; GhostMaterial mat; bool hasMat = false; };
@@ -693,10 +693,11 @@ struct GhostModEntity
 
 // ---- Volumes (Utilities palette) ----
 constexpr unsigned int GHOST_MAX_VOLUMES = 16;
-constexpr int GHOST_VOL_PARAMS = 16;     // per-type float parameters (meaning defined by each phase)
+constexpr int GHOST_VOL_PARAMS = 96;     
 constexpr int GHOST_VOL_TEXTURES = 4;    // per-type texture ids (cubemap, noise ...)
-enum GhostVolumeType { GHOST_VOL_REFLECTION = 0, GHOST_VOL_FOG, GHOST_VOL_POST, GHOST_VOL_COUNT };
+enum GhostVolumeType { GHOST_VOL_REFLECTION = 0, GHOST_VOL_FOG, GHOST_VOL_POST, GHOST_VOL_OVERLAY, GHOST_VOL_COUNT };
 enum GhostVolumeShape { GHOST_VOLSHAPE_BOX = 0, GHOST_VOLSHAPE_SPHERE };
+
 
 struct GhostVolume
 {
@@ -834,6 +835,122 @@ inline void GhostPostVolParams_Fix(GhostVolume& v)
     p[PPV_UNBOUND] = p[PPV_UNBOUND] > 0.5f ? 1.0f : 0.0f;
 }
 
+// ---- Overlay Filter FX (Utilities > Overlay Filter FX). Parameters live in GhostVolume::p, textures in GhostVolume::tex ----
+// X(name, default, min, max). ORDER MATTERS: the HLSL defines are generated from this list and the C# enum OfxP must match it.
+#define GHOST_OFX_PARAMS(X) \
+    X(MASK, 17.0f, 0.0f, 8191.0f) \
+    X(SCOPE, 0.0f, 0.0f, 4.0f) \
+    X(TARGET, 0.0f, 0.0f, 1000000.0f) \
+    X(WEIGHT, 1.0f, 0.0f, 1.0f) \
+    X(FEATHER, 0.15f, 0.0f, 2.0f) \
+    X(GRAIN_AMOUNT, 0.25f, 0.0f, 1.0f) \
+    X(GRAIN_SIZE, 1.5f, 1.0f, 8.0f) \
+    X(GRAIN_SPEED, 24.0f, 0.0f, 60.0f) \
+    X(GRAIN_LUMA, 0.6f, 0.0f, 1.0f) \
+    X(GRAIN_COLOR, 0.0f, 0.0f, 1.0f) \
+    X(GRAIN_TEX, 0.0f, 0.0f, 1.0f) \
+    X(GLARE_INTENSITY, 0.8f, 0.0f, 4.0f) \
+    X(GLARE_SIZE, 0.35f, 0.02f, 1.5f) \
+    X(GLARE_STREAKS, 0.5f, 0.0f, 1.0f) \
+    X(GLARE_DIRT, 0.0f, 0.0f, 1.0f) \
+    X(GLARE_R, 1.0f, 0.0f, 1.0f) \
+    X(GLARE_G, 0.9f, 0.0f, 1.0f) \
+    X(GLARE_B, 0.7f, 0.0f, 1.0f) \
+    X(GLARE_OCCLUDE, 1.0f, 0.0f, 1.0f) \
+    X(NOISE_AMOUNT, 0.15f, 0.0f, 1.0f) \
+    X(NOISE_SCALE, 1.0f, 1.0f, 16.0f) \
+    X(NOISE_SPEED, 12.0f, 0.0f, 60.0f) \
+    X(NOISE_TYPE, 0.0f, 0.0f, 3.0f) \
+    X(NOISE_BLEND, 0.0f, 0.0f, 2.0f) \
+    X(BASE_R, 0.2f, 0.0f, 1.0f) \
+    X(BASE_G, 0.4f, 0.0f, 1.0f) \
+    X(BASE_B, 0.8f, 0.0f, 1.0f) \
+    X(BASE_AMOUNT, 0.25f, 0.0f, 1.0f) \
+    X(BASE_BLEND, 0.0f, 0.0f, 4.0f) \
+    X(BASE_TEX, 0.0f, 0.0f, 1.0f) \
+    X(BASE_TILE, 1.0f, 0.1f, 16.0f) \
+    X(VIG_INTENSITY, 0.55f, 0.0f, 1.0f) \
+    X(VIG_RADIUS, 0.55f, 0.0f, 1.5f) \
+    X(VIG_SOFT, 0.7f, 0.01f, 2.0f) \
+    X(VIG_ROUND, 1.0f, 0.0f, 1.0f) \
+    X(VIG_R, 0.0f, 0.0f, 1.0f) \
+    X(VIG_G, 0.0f, 0.0f, 1.0f) \
+    X(VIG_B, 0.0f, 0.0f, 1.0f) \
+    X(CA_AMOUNT, 0.004f, 0.0f, 0.05f) \
+    X(CA_POWER, 1.0f, 0.0f, 4.0f) \
+    X(CA_ANGLE, 0.0f, -180.0f, 180.0f) \
+    X(CG_BRIGHT, 0.0f, -1.0f, 1.0f) \
+    X(CG_CONTRAST, 1.0f, 0.0f, 2.0f) \
+    X(CG_SAT, 1.0f, 0.0f, 3.0f) \
+    X(CG_GAMMA, 1.0f, 0.3f, 3.0f) \
+    X(CG_TEMP, 0.0f, -1.0f, 1.0f) \
+    X(CG_TINT, 0.0f, -1.0f, 1.0f) \
+    X(CG_HUE, 0.0f, -180.0f, 180.0f) \
+    X(CG_LIFT, 0.0f, -0.2f, 0.2f) \
+    X(CG_GAIN, 1.0f, 0.25f, 3.0f) \
+    X(SEPIA_AMOUNT, 1.0f, 0.0f, 1.0f) \
+    X(GRAY_AMOUNT, 1.0f, 0.0f, 1.0f) \
+    X(NV_AMOUNT, 1.0f, 0.0f, 1.0f) \
+    X(NV_GAIN, 3.0f, 0.5f, 10.0f) \
+    X(NV_R, 0.25f, 0.0f, 1.0f) \
+    X(NV_G, 1.0f, 0.0f, 1.0f) \
+    X(NV_B, 0.35f, 0.0f, 1.0f) \
+    X(NV_NOISE, 0.3f, 0.0f, 1.0f) \
+    X(NV_SCAN, 0.25f, 0.0f, 1.0f) \
+    X(IR_AMOUNT, 1.0f, 0.0f, 1.0f) \
+    X(IR_FOLIAGE, 0.8f, 0.0f, 1.0f) \
+    X(IR_CONTRAST, 1.2f, 0.5f, 3.0f) \
+    X(IR_HEAT, 0.0f, 0.0f, 1.0f) \
+    X(BLUR_AMOUNT, 1.0f, 0.0f, 1.0f) \
+    X(BLUR_RADIUS, 4.0f, 0.5f, 32.0f) \
+    X(BLUR_TYPE, 0.0f, 0.0f, 2.0f) \
+    X(BLUR_ANGLE, 0.0f, -180.0f, 180.0f) \
+    X(DIST_AMOUNT, 0.3f, -1.0f, 1.0f) \
+    X(DIST_TYPE, 0.0f, 0.0f, 3.0f) \
+    X(DIST_FREQ, 8.0f, 0.5f, 64.0f) \
+    X(DIST_SPEED, 1.0f, 0.0f, 10.0f)
+
+enum GhostOverlayParam
+{
+#define X(n, d, lo, hi) OFX_##n,
+    GHOST_OFX_PARAMS(X)
+#undef X
+    OFX_COUNT,
+    OFX_VERSION = GHOST_VOL_PARAMS - 1      // 0 = never initialised: gets the defaults
+};
+static_assert(OFX_COUNT < OFX_VERSION, "GHOST_VOL_PARAMS is too small for the Overlay FX parameters");
+static_assert(GHOST_VOL_PARAMS % 4 == 0, "the Overlay FX constant buffer copies p[] as float4s");
+
+// bit i of OFX_MASK = effect i. The order is also the order of the C# FxNames list.
+enum GhostOverlayFxBit
+{
+    OFXB_GRAIN = 1, OFXB_GLARE = 2, OFXB_NOISE = 4, OFXB_BASE = 8, OFXB_VIGNETTE = 16, OFXB_CHROMA = 32, OFXB_GRADE = 64,
+    OFXB_SEPIA = 128, OFXB_GRAY = 256, OFXB_NIGHT = 512, OFXB_INFRARED = 1024, OFXB_BLUR = 2048, OFXB_DISTORT = 4096
+};
+
+inline void GhostOverlayParams_Fix(GhostVolume& v)
+{
+    struct Row { float def, lo, hi; };
+    static const Row kRows[OFX_COUNT] = {
+#define X(n, d, lo, hi) { d, lo, hi },
+        GHOST_OFX_PARAMS(X)
+#undef X
+    };
+    float* p = v.p;
+    if (p[OFX_VERSION] < 0.5f)
+    {
+        for (int i = 0; i < OFX_COUNT; i++) p[i] = kRows[i].def;
+        p[OFX_VERSION] = 1.0f;
+    }
+    for (int i = 0; i < OFX_COUNT; i++)
+    {
+        const float x = p[i];
+        p[i] = (x != x) ? kRows[i].def : (x < kRows[i].lo ? kRows[i].lo : (x > kRows[i].hi ? kRows[i].hi : x));
+    }
+    const int ints[] = { OFX_MASK, OFX_SCOPE, OFX_TARGET, OFX_NOISE_TYPE, OFX_NOISE_BLEND, OFX_BASE_BLEND, OFX_BLUR_TYPE, OFX_DIST_TYPE };
+    for (int i : ints) p[i] = (float)(int)(p[i] + 0.5f);
+}
+
 
 inline void GhostVolume_Clamp(GhostVolume& v)
 {
@@ -850,6 +967,7 @@ inline void GhostVolume_Clamp(GhostVolume& v)
     if (v.type == GHOST_VOL_REFLECTION) GhostProbeParams_Fix(v);
     else if (v.type == GHOST_VOL_FOG) GhostFogVolParams_Fix(v);
     else if (v.type == GHOST_VOL_POST) GhostPostVolParams_Fix(v);
+    else if (v.type == GHOST_VOL_OVERLAY) GhostOverlayParams_Fix(v); 
 }
 
 // ---- Post processing (scene settings) ----
@@ -1101,7 +1219,9 @@ inline GhostCamera* GhostScene_AddCamera(GhostScene& s)
 inline GhostVolume* GhostScene_AddVolume(GhostScene& s, int type)
 {
     if (type < 0 || type >= GHOST_VOL_COUNT || s.volumes.size() >= GHOST_MAX_VOLUMES) return nullptr;
-    static const char* names[GHOST_VOL_COUNT] = { "Reflection Capture", "Fog Volume", "Post Process Volume" };
+    static const char* names[GHOST_VOL_COUNT] = { "Reflection Capture", "Fog Volume", "Post Process Volume", "Overlay Filter FX" };
+    
+     
     GhostVolume v;
     v.id = s.nextId++;
     v.type = type;
@@ -1111,6 +1231,7 @@ inline GhostVolume* GhostScene_AddVolume(GhostScene& s, int type)
     if (type == GHOST_VOL_REFLECTION) GhostProbeParams_Fix(v);                 // defaults
     if (type == GHOST_VOL_FOG) GhostFogVolParams_Fix(v);
     if (type == GHOST_VOL_POST) { GhostPostVolParams_Fix(v); v.blend = 3.0f; }       // post volumes want a wide, soft edge
+    if (type == GHOST_VOL_OVERLAY) GhostOverlayParams_Fix(v);                
     s.volumes.push_back(v);
     s.version++;
     return &s.volumes.back();

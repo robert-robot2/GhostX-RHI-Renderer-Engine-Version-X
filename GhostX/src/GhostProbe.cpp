@@ -131,7 +131,7 @@ static bool CompileProbe(const std::string& src, const char* entry, const char* 
 static void WriteNullProbe(ID3D12Device* dev, GhostPipeline* p, int slot)
 {
     D3D12_SHADER_RESOURCE_VIEW_DESC cd = {};
-    cd.Format = GHOST_HDR_FORMAT;
+    cd.Format = GHOST_DATA_FORMAT;
     cd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
     cd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     cd.TextureCube.MipLevels = 1;
@@ -198,7 +198,7 @@ GhostResult GhostProbe_Init(IGhostRHI* rhi, GhostProbeSys& s)
     d.InputLayout = { nullptr, 0 };
     d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     d.NumRenderTargets = 1;
-    d.RTVFormats[0] = GHOST_HDR_FORMAT;
+    d.RTVFormats[0] = GHOST_DATA_FORMAT;
     d.SampleDesc.Count = 1;
     d.SampleMask = UINT_MAX;
     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -289,7 +289,7 @@ GhostResult GhostProbe_EnsureSlot(IGhostRHI* rhi, GhostPipeline* p, GhostProbeSy
     rd.Height = res;
     rd.DepthOrArraySize = 6;
     rd.MipLevels = (UINT16)mips;
-    rd.Format = GHOST_HDR_FORMAT;
+    rd.Format = GHOST_DATA_FORMAT;
     rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -304,7 +304,7 @@ GhostResult GhostProbe_EnsureSlot(IGhostRHI* rhi, GhostPipeline* p, GhostProbeSy
         for (int f = 0; f < 6; f++)
         {
             D3D12_RENDER_TARGET_VIEW_DESC rv = {};
-            rv.Format = GHOST_HDR_FORMAT;
+            rv.Format = GHOST_DATA_FORMAT;
             rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
             rv.Texture2DArray.MipSlice = m;
             rv.Texture2DArray.FirstArraySlice = (UINT)f;
@@ -312,7 +312,7 @@ GhostResult GhostProbe_EnsureSlot(IGhostRHI* rhi, GhostPipeline* p, GhostProbeSy
             dev->CreateRenderTargetView(cube.Get(), &rv, PHandle(s.rtvHeap.Get(), RtvIndex(slot, m, f), s.rtvInc));
         }
         D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};                 // one mip, for the blur pass that reads it
-        sv.Format = GHOST_HDR_FORMAT;
+        sv.Format = GHOST_DATA_FORMAT;
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
         sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sv.TextureCube.MostDetailedMip = m;
@@ -321,7 +321,7 @@ GhostResult GhostProbe_EnsureSlot(IGhostRHI* rhi, GhostPipeline* p, GhostProbeSy
     }
 
     D3D12_SHADER_RESOURCE_VIEW_DESC full = {};                   // the whole chain, for the scene shader (t2 + slot)
-    full.Format = GHOST_HDR_FORMAT;
+    full.Format = GHOST_DATA_FORMAT;
     full.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
     full.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     full.TextureCube.MostDetailedMip = 0;
@@ -357,7 +357,7 @@ GhostResult GhostProbe_EnsureScratch(IGhostRHI* rhi, GhostProbeSys& s, unsigned 
     rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 
     ComPtr<ID3D12Resource> c, dp;
-    rd.Format = GHOST_HDR_FORMAT;
+    rd.Format = GHOST_DATA_FORMAT;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
         D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&c)))) return GHOST_FAIL;
@@ -371,7 +371,7 @@ GhostResult GhostProbe_EnsureScratch(IGhostRHI* rhi, GhostProbeSys& s, unsigned 
         D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&dp)))) return GHOST_FAIL;
 
     D3D12_RENDER_TARGET_VIEW_DESC rv = {};
-    rv.Format = GHOST_HDR_FORMAT;
+    rv.Format = GHOST_DATA_FORMAT;
     rv.ViewDimension = samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
     dev->CreateRenderTargetView(c.Get(), &rv, PHandle(s.rtvHeap.Get(), ScratchRtvIndex(), s.rtvInc));
 
@@ -427,7 +427,7 @@ void GhostProbe_EndFace(IGhostRHI* rhi, GhostPipeline* p, GhostProbeSys& s, int 
         b[0] = PTrans(s.scratchColor.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
         b[1] = PTrans(ps.cube.Get(), sub, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
         cmd->ResourceBarrier(2, b);
-        cmd->ResolveSubresource(ps.cube.Get(), sub, s.scratchColor.Get(), 0, GHOST_HDR_FORMAT);
+        cmd->ResolveSubresource(ps.cube.Get(), sub, s.scratchColor.Get(), 0, GHOST_DATA_FORMAT);
         b[0] = PTrans(s.scratchColor.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         b[1] = PTrans(ps.cube.Get(), sub, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         cmd->ResourceBarrier(2, b);

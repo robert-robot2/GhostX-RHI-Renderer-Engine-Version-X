@@ -198,6 +198,18 @@ namespace GhostShell
         protected override string[] Items => Names;
     }
 
+
+    internal class ColorModeConverter : FixedListConverter
+    {
+        public static readonly string[] Names = { "SDR (default, cheapest)", "HDR10 (needs Windows HDR on)", "scRGB (needs Windows HDR on)" };
+        protected override string[] Items => Names;
+    }
+    internal class SceneBufferConverter : FixedListConverter
+    {
+        public static readonly string[] Names = { "Fast (11-bit float, half the memory)", "Precise (16-bit float)" };
+        protected override string[] Items => Names;
+    }
+
     internal class FogEnvConverter : FixedListConverter
     {
         public static readonly string[] Names = { "Fog Color", "Reflection Capture (cubemap)", "Texture (lat-long image)" };
@@ -1764,6 +1776,44 @@ namespace GhostShell
             set { var t = GetTune(); t.filterLodFrac = value; SetTune(t); }
         }
 
+        [Category("Display (restart to apply)"), DisplayName("Color Mode")]
+        [TypeConverter(typeof(ColorModeConverter))]
+        public string ColorMode
+        {
+            get => ColorModeConverter.Names[Math.Clamp(GhostSettings.Data.ColorMode, 0, 2)];
+            set { int i = Array.IndexOf(ColorModeConverter.Names, value); if (i >= 0) { GhostSettings.Data.ColorMode = i; GhostSettings.Save(); } }
+        }
+
+        [Category("Display (restart to apply)"), DisplayName("Scene Buffer (SDR only, HDR always uses Precise)")]
+        [TypeConverter(typeof(SceneBufferConverter))]
+        public string SceneBuffer
+        {
+            get => SceneBufferConverter.Names[Math.Clamp(GhostSettings.Data.ScenePrecise, 0, 1)];
+            set { int i = Array.IndexOf(SceneBufferConverter.Names, value); if (i >= 0) { GhostSettings.Data.ScenePrecise = i; GhostSettings.Save(); } }
+        }
+
+        [Category("Display"), DisplayName("Paper White (nits, HDR modes, 80-500)")]
+        public float PaperWhite
+        {
+            get => GhostSettings.Data.PaperWhite;
+            set { GhostSettings.Data.PaperWhite = Math.Clamp(value, 80f, 500f); GhostSettings.Save(); GhostEngine.GhostEngine_SetPaperWhite(GhostSettings.Data.PaperWhite); }
+        }
+
+        [Category("Display"), DisplayName("Active Mode"), ReadOnly(true)]
+        public string ActiveMode
+        {
+            get
+            {
+                int m = GhostEngine.GhostEngine_GetColorMode();
+                string s = new[] { "SDR", "HDR10", "scRGB" }[Math.Clamp(m, 0, 2)] +
+                           (GhostEngine.GhostEngine_GetSceneBitsPerPixel() == 64 ? ", 16-bit scene" : ", 11-bit scene");
+                if (GhostSettings.Data.ColorMode != m)
+                    s += GhostEngine.GhostEngine_GetHdrDisplay() == 0 && GhostSettings.Data.ColorMode != 0
+                        ? "   (HDR unavailable: Windows HDR is off for this monitor)" : "   (restart pending)";
+                return s;
+            }
+        }
+
         private static GhostPostInfo GetPost() { GhostEngine.GhostEngine_GetPostSettings(out var p); return p; }
         private static void SetPost(GhostPostInfo p) => GhostEngine.GhostEngine_SetPostSettings(ref p);
 
@@ -2060,6 +2110,302 @@ namespace GhostShell
         [TypeConverter(typeof(AmbienceChoiceConverter))]
         public string SceneAmbience { get => GhostSceneAudio.Get(1); set => GhostSceneAudio.Set(1, value); }
     }
+
+    // ============================================================
+    //  Overlay Filter FX (Utilities palette)
+    // ============================================================
+    internal enum OfxP   // SAME ORDER as GHOST_OFX_PARAMS in GhostScene.h
+    {
+        Mask, Scope, Target, Weight, Feather,
+        GrainAmount, GrainSize, GrainSpeed, GrainLuma, GrainColor, GrainTex,
+        GlareIntensity, GlareSize, GlareStreaks, GlareDirt, GlareR, GlareG, GlareB, GlareOcclude,
+        NoiseAmount, NoiseScale, NoiseSpeed, NoiseType, NoiseBlend,
+        BaseR, BaseG, BaseB, BaseAmount, BaseBlend, BaseTex, BaseTile,
+        VigIntensity, VigRadius, VigSoft, VigRound, VigR, VigG, VigB,
+        CaAmount, CaPower, CaAngle,
+        CgBright, CgContrast, CgSat, CgGamma, CgTemp, CgTint, CgHue, CgLift, CgGain,
+        SepiaAmount, GrayAmount,
+        NvAmount, NvGain, NvR, NvG, NvB, NvNoise, NvScan,
+        IrAmount, IrFoliage, IrContrast, IrHeat,
+        BlurAmount, BlurRadius, BlurType, BlurAngle,
+        DistAmount, DistType, DistFreq, DistSpeed
+    }
+
+    internal sealed class OverlayScopeConverter : FixedListConverter
+    {
+        public static readonly string[] Names = { "Global (every viewport)", "Viewport (one camera)", "Object (pixels of one object)",
+        "Landscape (Tile Map terrain)", "Volume (reserved, not active yet)" };
+        protected override string[] Items => Names;
+    }
+    internal sealed class FxNoiseTypeConverter : FixedListConverter
+    { public static readonly string[] Names = { "White (mono)", "Colored", "Blotchy (low frequency)", "Texture" }; protected override string[] Items => Names; }
+    internal sealed class FxNoiseBlendConverter : FixedListConverter
+    { public static readonly string[] Names = { "Add", "Multiply", "Replace (TV static)" }; protected override string[] Items => Names; }
+    internal sealed class FxBaseBlendConverter : FixedListConverter
+    { public static readonly string[] Names = { "Mix", "Multiply", "Screen", "Add", "Overlay" }; protected override string[] Items => Names; }
+    internal sealed class FxBlurTypeConverter : FixedListConverter
+    { public static readonly string[] Names = { "Soft (disc)", "Radial (zoom)", "Directional (motion)" }; protected override string[] Items => Names; }
+    internal sealed class FxDistTypeConverter : FixedListConverter
+    { public static readonly string[] Names = { "Lens (+/- barrel, pincushion)", "Wave", "Ripple (from centre)", "Texture map" }; protected override string[] Items => Names; }
+
+    internal sealed class OverlayTargetConverter : StringConverter
+    {
+        public override bool GetStandardValuesSupported(ITypeDescriptorContext? context) => true;
+        public override bool GetStandardValuesExclusive(ITypeDescriptorContext? context) => true;
+        public override StandardValuesCollection GetStandardValues(ITypeDescriptorContext? context)
+            => new StandardValuesCollection(OverlayFxProxy.TargetChoices((context?.Instance as OverlayFxProxy)?.Scope ?? 0));
+    }
+
+    // A drop-down with a tick box per effect
+    internal sealed class FxMaskEditor : System.Drawing.Design.UITypeEditor
+    {
+        public override System.Drawing.Design.UITypeEditorEditStyle GetEditStyle(ITypeDescriptorContext? context)
+            => System.Drawing.Design.UITypeEditorEditStyle.DropDown;
+
+        public override object? EditValue(ITypeDescriptorContext? context, IServiceProvider provider, object? value)
+        {
+            if (context?.Instance is not OverlayFxProxy p) return value;
+            if (provider.GetService(typeof(System.Windows.Forms.Design.IWindowsFormsEditorService)) is not System.Windows.Forms.Design.IWindowsFormsEditorService svc) return value;
+
+            int mask = p.Mask;
+            var list = new CheckedListBox
+            {
+                CheckOnClick = true,
+                BorderStyle = BorderStyle.None,
+                BackColor = Color.FromArgb(0x1E, 0x1E, 0x1E),
+                ForeColor = Color.FromArgb(0xF2, 0xF2, 0xF2),
+                IntegralHeight = false,
+                Height = OverlayFxProxy.FxNames.Length * 18 + 6,
+            };
+            for (int i = 0; i < OverlayFxProxy.FxNames.Length; i++) list.Items.Add(OverlayFxProxy.FxNames[i], (mask & (1 << i)) != 0);
+            list.ItemCheck += (s, e) =>                       // only applied when the drop-down closes, so the grid isn't rebuilt under it
+            {
+                int bit = 1 << e.Index;
+                mask = e.NewValue == CheckState.Checked ? (mask | bit) : (mask & ~bit);
+            };
+            svc.DropDownControl(list);
+            p.Mask = mask;
+            return p.MaskSummary;
+        }
+    }
+
+    internal enum FxKind { Float, Bool, Enum, Color, Texture }
+
+    internal sealed class FxRow
+    {
+        public string Name = ""; public FxKind Kind; public OfxP K; public int Slot; public string[]? Names; public Type? Conv;
+        public static FxRow Fl(string n, OfxP k) => new FxRow { Name = n, Kind = FxKind.Float, K = k };
+        public static FxRow Bo(string n, OfxP k) => new FxRow { Name = n, Kind = FxKind.Bool, K = k };
+        public static FxRow En(string n, OfxP k, string[] names, Type conv) => new FxRow { Name = n, Kind = FxKind.Enum, K = k, Names = names, Conv = conv };
+        public static FxRow Co(string n, OfxP firstOfThree) => new FxRow { Name = n, Kind = FxKind.Color, K = firstOfThree };
+        public static FxRow Tx(string n, int slot) => new FxRow { Name = n, Kind = FxKind.Texture, Slot = slot };
+    }
+    internal sealed class FxDef { public int Bit; public string Title = ""; public FxRow[] Rows = Array.Empty<FxRow>(); }
+
+    internal sealed class FxProp : PropertyDescriptor
+    {
+        private readonly Func<object?> _get; private readonly Action<object?> _set; private readonly Type _type; private readonly bool _ro;
+        public FxProp(string name, Type type, Func<object?> get, Action<object?> set, bool ro, Attribute[] attrs) : base(name, attrs)
+        { _type = type; _get = get; _set = set; _ro = ro; }
+        public override Type ComponentType => typeof(OverlayFxProxy);
+        public override bool IsReadOnly => _ro;
+        public override Type PropertyType => _type;
+        public override bool CanResetValue(object component) => false;
+        public override object? GetValue(object? component) => _get();
+        public override void ResetValue(object component) { }
+        public override void SetValue(object? component, object? value) { if (!_ro) _set(value); }
+        public override bool ShouldSerializeValue(object component) => false;
+    }
+
+    // Details panel of an Overlay Filter FX. The property list is built on demand: only the ticked effects show their parameters.
+    internal sealed class OverlayFxProxy : ICustomTypeDescriptor
+    {
+        public static readonly string[] FxNames = { "Film Grain", "Camera Sun Glare", "Noise", "Base Color", "Vignette", "Chromatic Aberration",
+        "Color Grading", "Sepia", "Grayscale", "Night Vision", "Infrared", "Blur", "Distortion" };       // bit i = 1 << i (same as the C++ bits)
+
+        private static FxDef D(int bit, string title, params FxRow[] rows) => new FxDef { Bit = bit, Title = title, Rows = rows };
+        private static readonly FxDef[] Defs =
+        {
+        D(1, FxNames[0], FxRow.Fl("Amount (0-1)", OfxP.GrainAmount), FxRow.Fl("Grain Size (px, 1-8)", OfxP.GrainSize),
+            FxRow.Fl("Speed (changes / sec)", OfxP.GrainSpeed), FxRow.Fl("Darks Bias (0 even, 1 shadows)", OfxP.GrainLuma),
+            FxRow.Fl("Colored (0-1)", OfxP.GrainColor), FxRow.Tx("Grain Texture (optional)", 0), FxRow.Fl("Texture Blend (0-1)", OfxP.GrainTex)),
+        D(2, FxNames[1], FxRow.Fl("Intensity (0-4)", OfxP.GlareIntensity), FxRow.Fl("Size (0.02-1.5)", OfxP.GlareSize),
+            FxRow.Fl("Streaks (0-1)", OfxP.GlareStreaks), FxRow.Co("Tint", OfxP.GlareR), FxRow.Bo("Blocked by Geometry", OfxP.GlareOcclude),
+            FxRow.Tx("Lens Dirt Texture (optional)", 1), FxRow.Fl("Lens Dirt Amount (0-1)", OfxP.GlareDirt)),
+        D(4, FxNames[2], FxRow.Fl("Amount (0-1)", OfxP.NoiseAmount), FxRow.En("Type", OfxP.NoiseType, FxNoiseTypeConverter.Names, typeof(FxNoiseTypeConverter)),
+            FxRow.En("Blend", OfxP.NoiseBlend, FxNoiseBlendConverter.Names, typeof(FxNoiseBlendConverter)),
+            FxRow.Fl("Scale (px, 1-16)", OfxP.NoiseScale), FxRow.Fl("Speed (changes / sec)", OfxP.NoiseSpeed),
+            FxRow.Tx("Noise Texture (Type = Texture)", 0)),
+        D(8, FxNames[3], FxRow.Co("Color", OfxP.BaseR), FxRow.Fl("Amount (0-1)", OfxP.BaseAmount),
+            FxRow.En("Blend", OfxP.BaseBlend, FxBaseBlendConverter.Names, typeof(FxBaseBlendConverter)),
+            FxRow.Tx("Overlay Texture (optional)", 3), FxRow.Fl("Texture Blend (0-1)", OfxP.BaseTex), FxRow.Fl("Texture Tiling", OfxP.BaseTile)),
+        D(16, FxNames[4], FxRow.Fl("Intensity (0-1)", OfxP.VigIntensity), FxRow.Fl("Start Radius (0-1.5, 1 = screen corner)", OfxP.VigRadius),
+            FxRow.Fl("Softness (0.01-2)", OfxP.VigSoft), FxRow.Fl("Roundness (0 oval, 1 circle)", OfxP.VigRound), FxRow.Co("Color", OfxP.VigR)),
+        D(32, FxNames[5], FxRow.Fl("Amount (0-0.05)", OfxP.CaAmount), FxRow.Fl("Radial Power (0 = one direction)", OfxP.CaPower),
+            FxRow.Fl("Direction (deg, when Power = 0)", OfxP.CaAngle)),
+        D(64, FxNames[6], FxRow.Fl("Brightness (-1 to 1)", OfxP.CgBright), FxRow.Fl("Contrast (0-2)", OfxP.CgContrast), FxRow.Fl("Saturation (0-3)", OfxP.CgSat),
+            FxRow.Fl("Gamma (0.3-3)", OfxP.CgGamma), FxRow.Fl("Temperature (-1 cool, 1 warm)", OfxP.CgTemp), FxRow.Fl("Tint (-1 green, 1 magenta)", OfxP.CgTint),
+            FxRow.Fl("Hue Shift (deg)", OfxP.CgHue), FxRow.Fl("Lift (shadows, -0.2 to 0.2)", OfxP.CgLift), FxRow.Fl("Gain (highlights, 0.25-3)", OfxP.CgGain)),
+        D(128, FxNames[7], FxRow.Fl("Amount (0-1)", OfxP.SepiaAmount)),
+        D(256, FxNames[8], FxRow.Fl("Amount (0-1)", OfxP.GrayAmount)),
+        D(512, FxNames[9], FxRow.Fl("Amount (0-1)", OfxP.NvAmount), FxRow.Fl("Light Gain (0.5-10)", OfxP.NvGain), FxRow.Co("Phosphor Color", OfxP.NvR),
+            FxRow.Fl("Noise (0-1)", OfxP.NvNoise), FxRow.Fl("Scanlines (0-1)", OfxP.NvScan)),
+        D(1024, FxNames[10], FxRow.Fl("Amount (0-1)", OfxP.IrAmount), FxRow.Fl("Foliage Glow (0-1)", OfxP.IrFoliage),
+            FxRow.Fl("Contrast (0.5-3)", OfxP.IrContrast), FxRow.Fl("Thermal Palette (0 film, 1 heat map)", OfxP.IrHeat)),
+        D(2048, FxNames[11], FxRow.Fl("Amount (0-1)", OfxP.BlurAmount), FxRow.Fl("Radius (px, 0.5-32)", OfxP.BlurRadius),
+            FxRow.En("Type", OfxP.BlurType, FxBlurTypeConverter.Names, typeof(FxBlurTypeConverter)), FxRow.Fl("Direction (deg, Directional)", OfxP.BlurAngle)),
+        D(4096, FxNames[12], FxRow.Fl("Amount (-1 to 1)", OfxP.DistAmount), FxRow.En("Type", OfxP.DistType, FxDistTypeConverter.Names, typeof(FxDistTypeConverter)),
+            FxRow.Fl("Frequency (0.5-64)", OfxP.DistFreq), FxRow.Fl("Speed (0-10)", OfxP.DistSpeed), FxRow.Tx("Distortion Map (Type = Texture map)", 2)),
+    };
+
+        private readonly int _id;
+        private readonly int _shownMask, _shownScope;
+        public Vec3Edit Position { get; }
+
+        public OverlayFxProxy(int id)
+        {
+            _id = id;
+            _shownMask = Mask; _shownScope = Scope;
+            Position = new Vec3Edit(
+                () => { var v = Read(); return (v.px, v.py, v.pz); },
+                (x, y, z) => { var v = Read(); v.px = x; v.py = y; v.pz = z; Write(v); });
+        }
+
+        private GhostVolumeInfo Read() { GhostEngine.GhostEngine_GetVolume(_id, out var v); return v; }
+        private void Write(GhostVolumeInfo v) => GhostEngine.GhostEngine_SetVolume(ref v);
+        private float F(OfxP k) => Read().p[(int)k];
+        private void S(OfxP k, float val) { var v = Read(); v.p[(int)k] = val; Write(v); }
+
+        internal int Mask { get => (int)(F(OfxP.Mask) + 0.5f); set => S(OfxP.Mask, value); }
+        internal int Scope => (int)(F(OfxP.Scope) + 0.5f);
+        internal bool OutOfDate() => Mask != _shownMask || Scope != _shownScope;
+
+        internal string MaskSummary
+        {
+            get
+            {
+                var on = new List<string>();
+                int m = Mask;
+                for (int i = 0; i < FxNames.Length; i++) if ((m & (1 << i)) != 0) on.Add(FxNames[i]);
+                return on.Count == 0 ? "None" : string.Join(", ", on);
+            }
+        }
+
+        // ---- target (camera / object / tile map) ----
+        internal static List<string> TargetChoices(int scope)
+        {
+            var l = new List<string>();
+            if (scope == 1) { l.Add("Main View Camera"); foreach (var (_, n) in GhostEntityList.Of(2)) l.Add(n); }
+            else if (scope == 2) { l.Add("None"); foreach (var (_, n) in GhostEntityList.Of(0)) l.Add(n); }
+            else if (scope == 3)
+            {
+                l.Add("All Landscape");
+                foreach (var (id, n) in GhostEntityList.Of(0)) { var tm = new GhostTileMapInfo(); if (GhostEngine.GhostEngine_GetTileMap(id, ref tm) != 0) l.Add(n); }
+            }
+            return l;
+        }
+        private string TargetName(int scope)
+        {
+            int id = (int)(F(OfxP.Target) + 0.5f);
+            string fallback = scope == 1 ? "Main View Camera" : (scope == 2 ? "None" : "All Landscape");
+            if (id == 0) return fallback;
+            string n = GhostNames.Of(id);
+            return n.Length > 0 ? n : fallback;
+        }
+        private void SetTarget(int scope, string name)
+        {
+            int found = 0;
+            foreach (var (id, n) in GhostEntityList.Of(scope == 1 ? 2 : 0)) if (n == name) found = id;
+            S(OfxP.Target, found);
+        }
+
+        // ---- property descriptors ----
+        private static PropertyDescriptor Prop(string cat, string display, Type type, Func<object?> get, Action<object?> set, bool ro = false, params Attribute[] extra)
+        {
+            var a = new List<Attribute> { new CategoryAttribute(cat), new DisplayNameAttribute(display) };
+            a.AddRange(extra);
+            return new FxProp(cat + "/" + display, type, get, set, ro, a.ToArray());
+        }
+
+        private PropertyDescriptor Make(string cat, FxRow r)
+        {
+            switch (r.Kind)
+            {
+                case FxKind.Bool:
+                    return Prop(cat, r.Name, typeof(bool), () => F(r.K) > 0.5f, v => S(r.K, (bool)v! ? 1f : 0f));
+                case FxKind.Enum:
+                    return Prop(cat, r.Name, typeof(string), () => r.Names![Math.Clamp((int)(F(r.K) + 0.5f), 0, r.Names.Length - 1)],
+                        v => { int i = Array.IndexOf(r.Names!, (string)v!); if (i >= 0) S(r.K, i); }, false, new TypeConverterAttribute(r.Conv!));
+                case FxKind.Color:
+                    return Prop(cat, r.Name, typeof(Color), () => GhostColorUtil.ToColor(F(r.K), F(r.K + 1), F(r.K + 2)),
+                        v =>
+                        {
+                            var c = (Color)v!; var vi = Read();
+                            vi.p[(int)r.K] = c.R / 255f; vi.p[(int)r.K + 1] = c.G / 255f; vi.p[(int)r.K + 2] = c.B / 255f;
+                            Write(vi);
+                        });
+                case FxKind.Texture:
+                    return Prop(cat, r.Name, typeof(string), () => GhostTextures.DisplayName(Read().tex[r.Slot]),
+                        v =>
+                        {
+                            string s = (string)v!;
+                            int tex = s == GhostTextures.ImportLabel ? GhostTextures.ImportFromDisk() : GhostTextures.IdFromDisplay(s);
+                            if (tex < 0) return;
+                            var vi = Read(); vi.tex[r.Slot] = tex; Write(vi);
+                        }, false, new TypeConverterAttribute(typeof(TextureChoiceConverter)));
+                default:
+                    return Prop(cat, r.Name, typeof(float), () => F(r.K), v => S(r.K, Convert.ToSingle(v)));
+            }
+        }
+
+        private PropertyDescriptorCollection BuildProps()
+        {
+            var l = new List<PropertyDescriptor>();
+            const string G = "Overlay Filter", A = "Apply To";
+            int scope = Scope, mask = Mask;
+
+            l.Add(Prop(G, "Name", typeof(string), () => GhostNames.Of(_id), _ => { }, true));
+            l.Add(Prop(G, "Enabled", typeof(bool), () => Read().enabled != 0, v => { var vi = Read(); vi.enabled = (bool)v! ? 1 : 0; Write(vi); }));
+            l.Add(Prop(G, "Effects (tick one or more)", typeof(string), () => MaskSummary, _ => { }, false,
+                new EditorAttribute(typeof(FxMaskEditor), typeof(System.Drawing.Design.UITypeEditor))));
+            l.Add(Prop(G, "Strength (0-1)", typeof(float), () => F(OfxP.Weight), v => S(OfxP.Weight, Convert.ToSingle(v))));
+            l.Add(Prop(G, "Priority (higher draws on top)", typeof(int), () => Read().priority,
+                v => { var vi = Read(); vi.priority = Math.Clamp(Convert.ToInt32(v), -100, 100); Write(vi); }));
+
+            l.Add(Prop(A, "Apply To", typeof(string), () => OverlayScopeConverter.Names[Math.Clamp(scope, 0, 4)],
+                v => { int i = Array.IndexOf(OverlayScopeConverter.Names, (string)v!); if (i >= 0) { S(OfxP.Scope, i); S(OfxP.Target, 0); } },
+                false, new TypeConverterAttribute(typeof(OverlayScopeConverter))));
+            if (scope >= 1 && scope <= 3)
+                l.Add(Prop(A, scope == 1 ? "Camera" : (scope == 2 ? "Object" : "Tile Map"), typeof(string), () => TargetName(scope),
+                    v => SetTarget(scope, (string)v!), false, new TypeConverterAttribute(typeof(OverlayTargetConverter))));
+            if (scope == 2 || scope == 3)
+                l.Add(Prop(A, "Edge Feather (0-2, fraction of size)", typeof(float), () => F(OfxP.Feather), v => S(OfxP.Feather, Convert.ToSingle(v))));
+            if (scope == 4)
+                l.Add(Prop(A, "Note", typeof(string), () => "Volume scope is reserved for a later phase (no effect yet)", _ => { }, true));
+
+            l.Add(Prop("Transform", "Position", typeof(Vec3Edit), () => Position, _ => { }));
+
+            foreach (FxDef d in Defs)
+                if ((mask & d.Bit) != 0)
+                    foreach (FxRow r in d.Rows) l.Add(Make("FX: " + d.Title, r));
+            return new PropertyDescriptorCollection(l.ToArray(), true);
+        }
+
+        // ---- ICustomTypeDescriptor ----
+        AttributeCollection ICustomTypeDescriptor.GetAttributes() => TypeDescriptor.GetAttributes(this, true);
+        string? ICustomTypeDescriptor.GetClassName() => TypeDescriptor.GetClassName(this, true);
+        string? ICustomTypeDescriptor.GetComponentName() => TypeDescriptor.GetComponentName(this, true);
+        TypeConverter ICustomTypeDescriptor.GetConverter() => TypeDescriptor.GetConverter(this, true);
+        EventDescriptor? ICustomTypeDescriptor.GetDefaultEvent() => TypeDescriptor.GetDefaultEvent(this, true);
+        PropertyDescriptor? ICustomTypeDescriptor.GetDefaultProperty() => null;
+        object? ICustomTypeDescriptor.GetEditor(Type editorBaseType) => TypeDescriptor.GetEditor(this, editorBaseType, true);
+        EventDescriptorCollection ICustomTypeDescriptor.GetEvents(Attribute[]? attributes) => TypeDescriptor.GetEvents(this, attributes, true);
+        EventDescriptorCollection ICustomTypeDescriptor.GetEvents() => TypeDescriptor.GetEvents(this, true);
+        PropertyDescriptorCollection ICustomTypeDescriptor.GetProperties(Attribute[]? attributes) => BuildProps();
+        PropertyDescriptorCollection ICustomTypeDescriptor.GetProperties() => BuildProps();
+        object? ICustomTypeDescriptor.GetPropertyOwner(PropertyDescriptor? pd) => this;
+    }
+
 
     // ============================================================
     //  The editor UI
@@ -3050,6 +3396,7 @@ namespace GhostShell
                     Add("Reflection Capture (Sphere)", "volume", 0);
                     Add("Fog Volume", "volume", 1);
                     Add("Post Process Volume", "volume", 2);
+                    Add("Overlay Filter FX", "volume", 3);
                     break;
                 case 8:
                     Add("Fire", "particle", 0);
@@ -3238,6 +3585,7 @@ namespace GhostShell
             ObjectProxy p => p.BehaviorOutOfDate(),
             SpriteProxy p => p.BehaviorOutOfDate(),
             TileMapProxy p => p.LayersOutOfDate(),
+            OverlayFxProxy p => p.OutOfDate(),
             _ => false,
         };
 
@@ -3348,7 +3696,7 @@ namespace GhostShell
                     if (GhostEngine.GhostEngine_GetCamera(id, ref c) != 0)
                         proxy = c.mode == 1 ? new OrbitCameraProxy(id) : new CameraProxy(id);
                     else if (GhostEngine.GhostEngine_GetVolume(id, out GhostVolumeInfo vi) != 0)
-                        proxy = VolumeProxy.Create(id, vi.type);
+                        proxy = vi.type == 3 ? new OverlayFxProxy(id) : (object)VolumeProxy.Create(id, vi.type);
                     else if (GhostModProxy.Exists(id))
                         proxy = new GhostModProxy(id);
                     else
@@ -3367,6 +3715,7 @@ namespace GhostShell
         {
             if (id == 0)
             {
+              
                 GhostEngine.GhostEngine_GetAmbient(out float r, out float g, out float b, out float k);
                 GhostEngine.GhostEngine_GetShadowSettings(out int se, out float ss);
                 GhostEngine.GhostEngine_GetShadowTuning(out GhostShadowTuning st);
