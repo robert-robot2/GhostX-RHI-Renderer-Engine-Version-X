@@ -12,6 +12,7 @@
 static const char* kTonemapHLSL = R"HLSL(
 Texture2D<float4> gHdr   : register(t0);
 Texture2D<float4> gBloom : register(t1);
+Texture2D<float> gExpo : register(t2);
 SamplerState sLin : register(s0);
 cbuffer TmCB : register(b0)
 {
@@ -72,7 +73,9 @@ float3 HdrRolloff(float3 c, float headroom)     // 1.0 = paper white. Untouched 
 float4 TmPS(float4 pos : SV_POSITION) : SV_TARGET
 {
     float3 enc = gHdr.Load(int3(int2(pos.xy), 0)).rgb;
-    float3 lin = pow(max(enc, 0.0f), 2.2f) * tm.x;
+      float ex = tm.x;
+    if (outp.z > 0.5f) ex *= exp2(gExpo.Load(int3(0, 0, 0)));            // auto exposure on top of the manual EV
+    float3 lin = pow(max(enc, 0.0f), 2.2f) * ex;
     if (tm.w > 0.5f)                                                     // bloom is already linear and already exposed
     {
         uint bw, bh;
@@ -100,6 +103,7 @@ float4 TmPS(float4 pos : SV_POSITION) : SV_TARGET
 // ============================================================
 static const char* kBloomHLSL = R"HLSL(
 Texture2D<float4> gSrc : register(t0);
+Texture2D<float> gExpo : register(t1);
 SamplerState sLin : register(s0);               // linear, clamp
 cbuffer BloomCB : register(b0)
 {
@@ -133,7 +137,8 @@ float3 Thresh(float3 c)                          // soft knee
 float3 TapPre(float2 uv, float2 o)
 {
     float3 enc = gSrc.SampleLevel(sLin, uv + o * pa.xy, 0).rgb;
-    return Thresh(pow(max(enc, 0.0f), 2.2f) * pb.x);
+    float ex = pb.x * (pb.y > 0.5f ? exp2(gExpo.Load(int3(0, 0, 0))) : 1.0f);
+    return Thresh(pow(max(enc, 0.0f), 2.2f) * ex);
 }
 
 float3 TapLin(float2 uv, float2 o) { return gSrc.SampleLevel(sLin, uv + o * pa.xy, 0).rgb; }
@@ -205,6 +210,9 @@ static D3D12_CPU_DESCRIPTOR_HANDLE PostHandle(ID3D12DescriptorHeap* heap, unsign
     h.ptr += (SIZE_T)index * inc;
     return h;
 }
+
+// Auto exposure targets live after the per-surface [hdr, bloom...] slots, in both the SRV and RTV heaps
+static unsigned int AeSlot(int id, int k) { return (unsigned int)GHOST_MAX_SURFACES * GHOST_POST_SRV_STRIDE + (unsigned int)id * 2u + (unsigned int)k; }
 
 static bool CompilePost(const char* src, const char* entry, const char* target, ID3DBlob** out)
 {
@@ -1203,6 +1211,300 @@ static void InitOverlayFx(ID3D12Device* dev, GhostPost& t)
 }
 
 // ============================================================
+//  Lens: depth of field (gather), camera motion blur (depth reprojection), sharpen (contrast adaptive)
+// ============================================================
+static const char* kLensHLSL = R"HLSL(
+Texture2D<float>  gDepth : register(t0);
+Texture2D<float4> gScene : register(t1);
+SamplerState sClamp : register(s0);
+
+cbuffer LensCB : register(b0)
+{
+    float4 cam;      // p00 p11 p02 p12
+    float4 cam2;     // p22 p23 width height
+    float4 dof;      // x focus distance, y blur px at full error, z max radius px, w taps
+    float4 dof2;     // x in-focus range, y on, z near blur on, w noise offset
+    float4 mb;       // x strength, y max px, z taps
+    float4 shp;      // x amount, y radius px
+    float4 eyeP;
+    float4 rightP;
+    float4 upP;
+    float4 fwdP;
+    row_major float4x4 prevVP;
+};
+
+float4 LensVS(uint vid : SV_VertexID) : SV_POSITION
+{
+    float2 c = float2((vid << 1) & 2, vid & 2);
+    return float4(c * 2.0f - 1.0f, 0.0f, 1.0f);
+}
+
+float LinZ(int2 px)
+{
+    px = clamp(px, int2(0, 0), int2(cam2.zw) - 1);
+    float d = gDepth.Load(int3(px, 0));
+    return d >= 0.99999f ? 1e6f : cam2.y / (d - cam2.x);
+}
+
+float IGN(int2 px) { return frac(52.9829189f * frac(dot(float2(px) + dof2.w, float2(0.06711056f, 0.00583715f)))); }
+
+// signed blur radius in pixels: + behind the focus, - in front of it
+float Coc(float z)
+{
+    if (dof2.y < 0.5f) return 0.0f;
+    const float dz = z - dof.x;
+    if (dz < 0.0f && dof2.z < 0.5f) return 0.0f;
+    const float outside = max(abs(dz) - dof2.x, 0.0f);
+    const float c = min(outside / max(z, 0.1f) * dof.y, dof.z);
+    return dz < 0.0f ? -c : c;
+}
+
+float4 DofPS(float4 sp : SV_POSITION) : SV_TARGET
+{
+    const int2 px = int2(sp.xy);
+    const float3 c0 = gScene.Load(int3(px, 0)).rgb;
+    const float z = LinZ(px);
+    const float coc = Coc(z);
+    const float cz = abs(coc);
+    const float Rg = max(cz, dof2.z > 0.5f ? dof.z * 0.35f : 0.0f);      // in-focus pixels still gather a little: near objects bleed over them
+    if (Rg < 0.75f) return float4(c0, 1.0f);
+
+    const int n = clamp((int)(dof.w + 0.5f), 8, 48);
+    const float ign = IGN(px);
+    float3 acc = c0;
+    float ws = 1.0f;
+    [loop] for (int i = 0; i < n; i++)
+    {
+        const float a = (float)i * 2.39996323f + ign * 6.2831853f;
+        const float r = sqrt(((float)i + 0.5f) / (float)n);
+        const float d = r * Rg;
+        const int2 q = clamp(px + int2(round(float2(cos(a), sin(a)) * d)), int2(0, 0), int2(cam2.zw) - 1);
+        const float zq = LinZ(q);
+        float w = saturate(abs(Coc(zq)) - d + 1.0f);                     // the sample's own blur disc reaches this pixel
+        if (zq > z) w *= saturate(cz - d + 1.0f);                        // a farther sample only blends in if this pixel is blurred that far itself
+        acc += gScene.Load(int3(q, 0)).rgb * w;
+        ws += w;
+    }
+    return float4(acc / ws, 1.0f);
+}
+
+float2 Velocity(int2 px, float z)
+{
+    const float zz = min(z, 2000.0f);                                    // the sky only follows camera rotation
+    const float2 ndc = float2(((float)px.x + 0.5f) / cam2.z * 2.0f - 1.0f, 1.0f - ((float)px.y + 0.5f) / cam2.w * 2.0f);
+    const float3 P = float3((ndc.x - cam.z) / cam.x, (ndc.y - cam.w) / cam.y, 1.0f) * zz;
+    const float3 W = eyeP.xyz + rightP.xyz * P.x + upP.xyz * P.y + fwdP.xyz * P.z;
+    const float4 pc = mul(prevVP, float4(W, 1.0f));
+    if (pc.w <= 1e-4f) return float2(0.0f, 0.0f);
+    const float2 pn = pc.xy / pc.w;
+    return ((float2(px) + 0.5f) / cam2.zw) - float2(pn.x * 0.5f + 0.5f, 0.5f - pn.y * 0.5f);
+}
+
+float4 MotionPS(float4 sp : SV_POSITION) : SV_TARGET
+{
+    const int2 px = int2(sp.xy);
+    const float2 uv = sp.xy / cam2.zw;
+    const float3 c0 = gScene.Load(int3(px, 0)).rgb;
+    const float z = LinZ(px);
+    float2 v = Velocity(px, z) * mb.x;
+    float len = length(v * cam2.zw);
+    if (len > mb.y) { v *= mb.y / len; len = mb.y; }
+    if (len < 0.75f) return float4(c0, 1.0f);
+
+    const int n = clamp((int)(mb.z + 0.5f), 4, 24);
+    const float ign = IGN(px);
+    float3 acc = c0;
+    float ws = 1.0f;
+    [loop] for (int i = 0; i < n; i++)
+    {
+        const float t = ((float)i + ign) / (float)n - 0.5f;
+        const int2 q = clamp(int2((uv + v * t) * cam2.zw), int2(0, 0), int2(cam2.zw) - 1);
+        const float zq = LinZ(q);
+        const float w = saturate(1.0f - max(z - zq, 0.0f) / (0.3f * z + 0.5f));   // much closer samples don't smear over this pixel
+        acc += gScene.Load(int3(q, 0)).rgb * w;
+        ws += w;
+    }
+    return float4(acc / ws, 1.0f);
+}
+
+float4 SharpPS(float4 sp : SV_POSITION) : SV_TARGET
+{
+    const float2 uv = sp.xy / cam2.zw;
+    const float2 o = shp.y / cam2.zw;
+    const float3 c  = gScene.Load(int3(int2(sp.xy), 0)).rgb;
+    const float3 up = gScene.SampleLevel(sClamp, uv + float2(0.0f, -o.y), 0).rgb;
+    const float3 dn = gScene.SampleLevel(sClamp, uv + float2(0.0f,  o.y), 0).rgb;
+    const float3 lf = gScene.SampleLevel(sClamp, uv + float2(-o.x, 0.0f), 0).rgb;
+    const float3 rt = gScene.SampleLevel(sClamp, uv + float2( o.x, 0.0f), 0).rgb;
+    const float3 mn = min(c, min(min(up, dn), min(lf, rt)));
+    const float3 mx = max(c, max(max(up, dn), max(lf, rt)));
+    const float3 amp = sqrt(saturate(min(mn, 1.0f - mx) / max(mx, 1e-3f)));      // less on edges that are already contrasty or HDR-bright
+    const float3 wgt = amp * lerp(-0.125f, -0.2f, saturate(shp.x));
+    const float3 res = (c + (up + dn + lf + rt) * wgt) / (1.0f + 4.0f * wgt);
+    return float4(max(lerp(c, res, saturate(shp.x * 1.5f)), 0.0f), 1.0f);
+}
+)HLSL";
+
+static void InitLens(ID3D12Device* dev, GhostPost& t)
+{
+    t.lensReady = false;
+    D3D12_DESCRIPTOR_RANGE range = {};
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range.NumDescriptors = 2;                                 // depth, scene copy
+    range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[0].DescriptorTable.NumDescriptorRanges = 1;
+    rp[0].DescriptorTable.pDescriptorRanges = &range;
+    rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rp[1].Constants.ShaderRegister = 0;
+    rp[1].Constants.Num32BitValues = 56;
+    rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC samp = LinearClampSampler();
+    D3D12_ROOT_SIGNATURE_DESC rsd = {};
+    rsd.NumParameters = 2; rsd.pParameters = rp; rsd.NumStaticSamplers = 1; rsd.pStaticSamplers = &samp;
+    ComPtr<ID3DBlob> blob, err;
+    if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
+        FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&t.lensRootSig))))
+        return;
+
+    ComPtr<ID3DBlob> vs, p1, p2, p3;
+    if (!CompilePost(kLensHLSL, "LensVS", "vs_5_1", &vs) || !CompilePost(kLensHLSL, "DofPS", "ps_5_1", &p1) ||
+        !CompilePost(kLensHLSL, "MotionPS", "ps_5_1", &p2) || !CompilePost(kLensHLSL, "SharpPS", "ps_5_1", &p3))
+    {
+        OutputDebugStringA("[GhostX] Lens shader failed to compile: depth of field / motion blur / sharpen are disabled.\n");
+        return;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+    d.pRootSignature = t.lensRootSig.Get();
+    d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    d.InputLayout = { nullptr, 0 };
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.NumRenderTargets = 1;
+    d.RTVFormats[0] = GHOST_DATA_FORMAT;
+    d.SampleDesc.Count = 1;
+    d.SampleMask = UINT_MAX;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.RasterizerState.DepthClipEnable = TRUE;
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    d.DepthStencilState.DepthEnable = FALSE;
+    d.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC a = d, b = d, c = d;
+    a.PS = { p1->GetBufferPointer(), p1->GetBufferSize() };
+    b.PS = { p2->GetBufferPointer(), p2->GetBufferSize() };
+    c.PS = { p3->GetBufferPointer(), p3->GetBufferSize() };
+    if (FAILED(dev->CreateGraphicsPipelineState(&a, IID_PPV_ARGS(&t.lensDofPso))) ||
+        FAILED(dev->CreateGraphicsPipelineState(&b, IID_PPV_ARGS(&t.lensMbPso))) ||
+        FAILED(dev->CreateGraphicsPipelineState(&c, IID_PPV_ARGS(&t.lensSharpPso))))
+        return;
+
+    D3D12_DESCRIPTOR_HEAP_DESC sh = {};
+    sh.NumDescriptors = GHOST_MAX_SURFACES * 2;
+    sh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    sh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(dev->CreateDescriptorHeap(&sh, IID_PPV_ARGS(&t.lensSrvHeap)))) return;
+    t.lensSrvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    t.lensReady = true;
+}
+
+// ============================================================
+//  Auto exposure: a single pixel measures the scene (16x16 grid, centre weighted, log average) and adapts over time
+// ============================================================
+static const char* kAeHLSL = R"HLSL(
+Texture2D<float4> gHdr  : register(t0);
+Texture2D<float>  gPrev : register(t1);
+SamplerState sLin : register(s0);
+cbuffer AeCB : register(b0)
+{
+    float4 a;       // x min EV, y max EV, z key, w reset (1 = jump straight to the target)
+    float4 b;       // x speed when brightening, y speed when darkening, z dt
+};
+
+float4 AeVS(uint vid : SV_VertexID) : SV_POSITION
+{
+    float2 c = float2((vid << 1) & 2, vid & 2);
+    return float4(c * 2.0f - 1.0f, 0.0f, 1.0f);
+}
+
+float AePS(float4 pos : SV_POSITION) : SV_TARGET
+{
+    float sum = 0.0f, wsum = 0.0f;
+    [loop] for (int y = 0; y < 16; y++)
+        [loop] for (int x = 0; x < 16; x++)
+        {
+            const float2 uv = (float2((float)x, (float)y) + 0.5f) / 16.0f;
+            const float3 lin = pow(max(gHdr.SampleLevel(sLin, uv, 0).rgb, 0.0f), 2.2f);
+            const float lum = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
+            const float2 q = uv - 0.5f;
+            const float w = exp(-dot(q, q) * 6.0f);
+            sum += log2(max(lum, 1e-4f)) * w;
+            wsum += w;
+        }
+    const float target = clamp(log2(a.z) - sum / wsum, a.x, a.y);        // the exposure (in stops) that brings the average to the key
+    if (a.w > 0.5f) return target;
+    const float prev = gPrev.Load(int3(0, 0, 0));
+    const float speed = target < prev ? b.y : b.x;
+    return prev + (target - prev) * (1.0f - exp(-b.z * speed));
+}
+)HLSL";
+
+static void InitAutoExposure(ID3D12Device* dev, GhostPost& t)
+{
+    t.aeReady = false;
+    D3D12_DESCRIPTOR_RANGE rg[2] = {};
+    D3D12_ROOT_PARAMETER rp[3] = {};
+    for (int i = 0; i < 2; i++)
+    {
+        rg[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        rg[i].NumDescriptors = 1;
+        rg[i].BaseShaderRegister = (UINT)i;
+        rg[i].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        rp[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[i].DescriptorTable.NumDescriptorRanges = 1;
+        rp[i].DescriptorTable.pDescriptorRanges = &rg[i];
+        rp[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
+    rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rp[2].Constants.ShaderRegister = 0;
+    rp[2].Constants.Num32BitValues = 8;
+    rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC samp = LinearClampSampler();
+    D3D12_ROOT_SIGNATURE_DESC rsd = {};
+    rsd.NumParameters = 3; rsd.pParameters = rp; rsd.NumStaticSamplers = 1; rsd.pStaticSamplers = &samp;
+    ComPtr<ID3DBlob> blob, err;
+    if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
+        FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&t.aeRootSig))))
+        return;
+    ComPtr<ID3DBlob> vs, ps;
+    if (!CompilePost(kAeHLSL, "AeVS", "vs_5_1", &vs) || !CompilePost(kAeHLSL, "AePS", "ps_5_1", &ps))
+    {
+        OutputDebugStringA("[GhostX] Auto exposure shader failed to compile: auto exposure is disabled.\n");
+        return;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+    d.pRootSignature = t.aeRootSig.Get();
+    d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    d.InputLayout = { nullptr, 0 };
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.NumRenderTargets = 1;
+    d.RTVFormats[0] = DXGI_FORMAT_R32_FLOAT;
+    d.SampleDesc.Count = 1;
+    d.SampleMask = UINT_MAX;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.RasterizerState.DepthClipEnable = TRUE;
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    d.DepthStencilState.DepthEnable = FALSE;
+    d.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    if (FAILED(dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&t.aePso)))) return;
+    t.aeReady = true;
+}
+
+ 
+// ============================================================
 //  Lifecycle
 // ============================================================
 GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
@@ -1221,7 +1523,7 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
         range.BaseShaderRegister = 0;
         range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-        D3D12_ROOT_PARAMETER rp[2] = {};
+        D3D12_ROOT_PARAMETER rp[3] = {};
         rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         rp[0].DescriptorTable.NumDescriptorRanges = 1;
         rp[0].DescriptorTable.pDescriptorRanges = &range;
@@ -1230,6 +1532,17 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
         rp[1].Constants.ShaderRegister = 0;
         rp[1].Constants.Num32BitValues = 12;
         rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_DESCRIPTOR_RANGE exr = {};                           // t2: the auto exposure value
+        exr.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        exr.NumDescriptors = 1;
+        exr.BaseShaderRegister = 2;
+        exr.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[2].DescriptorTable.NumDescriptorRanges = 1;
+        rp[2].DescriptorTable.pDescriptorRanges = &exr;
+        rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
 
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
         rsd.NumParameters = 2;
@@ -1246,7 +1559,7 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
         D3D12_DESCRIPTOR_RANGE range = {};
         range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         range.NumDescriptors = 1;
-        range.BaseShaderRegister = 0;
+        range.BaseShaderRegister = 1;
         range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
         D3D12_ROOT_PARAMETER rp[2] = {};
@@ -1260,7 +1573,7 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
         rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
-        rsd.NumParameters = 2;
+        rsd.NumParameters = 3;
         rsd.pParameters = rp;
         rsd.NumStaticSamplers = 1;
         rsd.pStaticSamplers = &samp;
@@ -1323,10 +1636,10 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
 
     // ---- heaps: per surface [hdr, bloom mip 0..5] ----
     D3D12_DESCRIPTOR_HEAP_DESC rh = {};
-    rh.NumDescriptors = GHOST_MAX_SURFACES * GHOST_POST_SRV_STRIDE;
+    rh.NumDescriptors = GHOST_MAX_SURFACES * GHOST_POST_SRV_STRIDE + GHOST_MAX_SURFACES * 2;
     rh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     D3D12_DESCRIPTOR_HEAP_DESC sh = {};
-    sh.NumDescriptors = GHOST_MAX_SURFACES * GHOST_POST_SRV_STRIDE;
+    sh.NumDescriptors = GHOST_MAX_SURFACES * GHOST_POST_SRV_STRIDE + GHOST_MAX_SURFACES * 2;
     sh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     sh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(dev->CreateDescriptorHeap(&rh, IID_PPV_ARGS(&t.rtvHeap))) ||
@@ -1334,10 +1647,21 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
         return GHOST_FAIL;
     t.rtvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     t.srvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    {   // exposure slots: null descriptors until a surface creates its 1x1 targets (tone map and bloom always bind them)
+        D3D12_SHADER_RESOURCE_VIEW_DESC nd = {};
+        nd.Format = DXGI_FORMAT_R32_FLOAT;
+        nd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        nd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nd.Texture2D.MipLevels = 1;
+        for (unsigned int i = 0; i < (unsigned int)GHOST_MAX_SURFACES * 2u; i++)
+            dev->CreateShaderResourceView(nullptr, &nd, PostHandle(t.srvHeap.Get(), (unsigned int)GHOST_MAX_SURFACES * GHOST_POST_SRV_STRIDE + i, t.srvInc));
+    }
     InitSsao(dev, t);                                          // optional: a failure only disables SSAO
     InitSsr(dev, t);                                           // optional: a failure only disables SSR
     InitSsgi(dev, t);                                          // optional: a failure only disables SSGI
     InitOverlayFx(dev, t);                                     // optional: a failure only disables Overlay Filter FX
+    InitLens(dev, t);                                          // optional: a failure only disables DOF / motion blur / sharpen
+    InitAutoExposure(dev, t);                                  // optional: a failure only disables auto exposure
     t.ready = true;
     return GHOST_OK;
 }
@@ -1359,6 +1683,8 @@ void GhostPost_Release(GhostPost& t, int id)
     for (int k = 0; k < 2; k++) { t.ssgiT[k][id].Reset(); t.ssgiBlur[k][id].Reset(); }
     t.ssgiW[id] = t.ssgiH[id] = 0;
     t.ssgiHave[id] = false;
+    t.aeTex[0][id].Reset(); t.aeTex[1][id].Reset(); t.aeRead[id] = 0; t.aeHave[id] = false;
+    t.lensHave[id] = false;
 }
 
 void GhostPost_Shutdown(GhostPost& t)
@@ -1376,6 +1702,8 @@ void GhostPost_Shutdown(GhostPost& t)
     t.fxCBMapped = nullptr;
     t.fxCB.Reset(); t.fxPso.Reset(); t.fxRootSig.Reset(); t.fxSrvHeap.Reset();
     t.fxReady = false;
+    t.lensDofPso.Reset(); t.lensMbPso.Reset(); t.lensSharpPso.Reset(); t.lensRootSig.Reset(); t.lensSrvHeap.Reset(); t.lensReady = false;
+    t.aePso.Reset(); t.aeRootSig.Reset(); t.aeReady = false;
     t.ready = false;
     t.ssaoPso.Reset(); t.ssaoBlurPso.Reset(); t.ssaoCompPso.Reset();
     t.ssaoRootSig.Reset(); t.ssaoRtvHeap.Reset(); t.ssaoSrvHeap.Reset();
@@ -1451,7 +1779,25 @@ GhostResult GhostPost_Ensure(IGhostRHI* rhi, GhostPost& t, int id, unsigned int 
         bv.Texture2D.MipLevels = 1;
         dev->CreateShaderResourceView(bc.Get(), &bv, PostHandle(t.srvHeap.Get(), base + 1 + m, t.srvInc));
     }
-
+    if (t.aeReady)                                            // auto exposure: two 1x1 R32F targets (ping-pong)
+    {
+        D3D12_RESOURCE_DESC ad = rd;
+        ad.Width = 1; ad.Height = 1; ad.MipLevels = 1; ad.Format = DXGI_FORMAT_R32_FLOAT;
+        for (int k = 0; k < 2; k++)
+        {
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ad,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&t.aeTex[k][id])))) {
+                t.aeTex[k][id].Reset(); continue;
+            }
+            dev->CreateRenderTargetView(t.aeTex[k][id].Get(), nullptr, PostHandle(t.rtvHeap.Get(), AeSlot(id, k), t.rtvInc));
+            D3D12_SHADER_RESOURCE_VIEW_DESC ev = {};
+            ev.Format = DXGI_FORMAT_R32_FLOAT;
+            ev.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            ev.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            ev.Texture2D.MipLevels = 1;
+            dev->CreateShaderResourceView(t.aeTex[k][id].Get(), &ev, PostHandle(t.srvHeap.Get(), AeSlot(id, k), t.srvInc));
+        }
+    }
     t.hdr[id] = r;
     t.bloom[id] = bc;
     t.w[id] = w;
@@ -1543,6 +1889,10 @@ bool GhostPost_Bloom(IGhostRHI* rhi, GhostPost& t, int id, unsigned int w, unsig
     ID3D12DescriptorHeap* heaps[] = { t.srvHeap.Get() };
     cmd->SetDescriptorHeaps(1, heaps);
     cmd->SetGraphicsRootSignature(t.bloomRootSig.Get());
+    const float aeOn = (s.autoExposure && t.aeReady && t.aeHave[id]) ? 1.0f : 0.0f;
+    D3D12_GPU_DESCRIPTOR_HANDLE exh = t.srvHeap->GetGPUDescriptorHandleForHeapStart();
+    exh.ptr += (UINT64)AeSlot(id, t.aeRead[id]) * t.srvInc;
+    cmd->SetGraphicsRootDescriptorTable(2, exh);
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // one full-screen pass: srcSlot = 0 (the HDR scene) or 1 + mip, dstMip = bloom mip written
@@ -1565,7 +1915,7 @@ bool GhostPost_Bloom(IGhostRHI* rhi, GhostPost& t, int id, unsigned int w, unsig
             g.ptr += (UINT64)(base + srcSlot) * t.srvInc;
             cmd->SetGraphicsRootDescriptorTable(0, g);
 
-            const float k[8] = { 1.0f / srcW, 1.0f / srcH, thr, knee, exposure, 0.0f, 0.0f, 0.0f };
+            const float k[8] = { 1.0f / srcW, 1.0f / srcH, thr, knee, exposure, aeOn, 0.0f, 0.0f };
             cmd->SetGraphicsRoot32BitConstants(1, 8, k, 0);
             if (blend) cmd->OMSetBlendFactor(blendF);
             cmd->DrawInstanced(3, 1, 0, 0);
@@ -1607,12 +1957,14 @@ void GhostPost_Tonemap(IGhostRHI* rhi, GhostPost& t, int id, D3D12_CPU_DESCRIPTO
     D3D12_GPU_DESCRIPTOR_HANDLE tbl = t.srvHeap->GetGPUDescriptorHandleForHeapStart();
     tbl.ptr += (UINT64)((unsigned int)id * GHOST_POST_SRV_STRIDE) * t.srvInc;      // [hdr, bloom mip 0]
     cmd->SetGraphicsRootDescriptorTable(0, tbl);
-
+    D3D12_GPU_DESCRIPTOR_HANDLE exh = t.srvHeap->GetGPUDescriptorHandleForHeapStart();
+    exh.ptr += (UINT64)AeSlot(id, t.aeRead[id]) * t.srvInc;
+    cmd->SetGraphicsRootDescriptorTable(2, exh);
     const float bi = s.bloomIntensity;
     const GhostFormats& F = GhostFmt();
     const float k[12] = { exp2f(s.exposureEV), (float)s.toneMode, s.whitePoint, t.bloomValid[id] ? 1.0f : 0.0f,
                           s.bloomTint[0] * bi, s.bloomTint[1] * bi, s.bloomTint[2] * bi, (float)(int)F.mode,
-                          F.paperWhite, F.peakNits, 0.0f, 0.0f };
+            F.paperWhite, F.peakNits, (s.autoExposure && t.aeReady && t.aeHave[id]) ? 1.0f : 0.0f, 0.0f };
     cmd->SetGraphicsRoot32BitConstants(1, 12, k, 0);
 
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -2158,4 +2510,107 @@ void GhostPost_Overlay(IGhostRHI* rhi, GhostPipeline* p, GhostPost& t, int id, I
 
     dbar = PostTrans(depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     cmd->ResourceBarrier(1, &dbar);
+}
+
+// ============================================================
+//  Lens passes
+// ============================================================
+void GhostPost_Lens(IGhostRHI* rhi, GhostPost& t, int id, ID3D12Resource* color, D3D12_CPU_DESCRIPTOR_HANDLE colorRTV,
+    ID3D12Resource* depth, unsigned int w, unsigned int h, GhostLensJob job, const float* vpClean, bool dof, bool mb, bool sharp)
+{
+    if (id < 0 || id >= GHOST_MAX_SURFACES || !vpClean) return;
+    memcpy(job.prevVP, t.lensHave[id] ? t.lensPrevVP[id] : vpClean, sizeof(float) * 16);   // first frame: no motion
+    GhostPost_LensTrack(t, id, vpClean);
+    if (!t.ready || !t.lensReady || !color || !depth || (!dof && !mb && !sharp)) return;
+    if (EnsureFogCopy(rhi, t, id, w, h) != GHOST_OK) return;
+
+    ID3D12Device* dev = rhi->GetDevice();
+    auto* cmd = rhi->GetCmdList();
+    ID3D12Resource* cp = t.fogCopy[id].Get();
+    const unsigned int sb = (unsigned int)id * 2;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    dev->CreateShaderResourceView(depth, &sv, PostHandle(t.lensSrvHeap.Get(), sb + 0, t.lensSrvInc));
+    sv.Format = GHOST_DATA_FORMAT;
+    dev->CreateShaderResourceView(cp, &sv, PostHandle(t.lensSrvHeap.Get(), sb + 1, t.lensSrvInc));
+
+    D3D12_RESOURCE_BARRIER db = PostTrans(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    cmd->ResourceBarrier(1, &db);
+
+    ID3D12DescriptorHeap* heaps[] = { t.lensSrvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootSignature(t.lensRootSig.Get());
+    D3D12_GPU_DESCRIPTOR_HANDLE g = t.lensSrvHeap->GetGPUDescriptorHandleForHeapStart();
+    g.ptr += (UINT64)sb * t.lensSrvInc;
+    cmd->SetGraphicsRootDescriptorTable(0, g);
+    cmd->SetGraphicsRoot32BitConstants(1, 56, &job, 0);
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    auto pass = [&](ID3D12PipelineState* pso)                 // copy the current image, then draw the filtered copy over it
+        {
+            D3D12_RESOURCE_BARRIER bar[2];
+            bar[0] = PostTrans(color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            bar[1] = PostTrans(cp, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            cmd->ResourceBarrier(2, bar);
+            cmd->CopyResource(cp, color);
+            bar[0] = PostTrans(color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            bar[1] = PostTrans(cp, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            cmd->ResourceBarrier(2, bar);
+            cmd->OMSetRenderTargets(1, &colorRTV, FALSE, nullptr);
+            D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+            D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
+            cmd->RSSetViewports(1, &vp);
+            cmd->RSSetScissorRects(1, &sc);
+            cmd->SetPipelineState(pso);
+            cmd->DrawInstanced(3, 1, 0, 0);
+        };
+    if (dof)   pass(t.lensDofPso.Get());
+    if (mb)    pass(t.lensMbPso.Get());
+    if (sharp) pass(t.lensSharpPso.Get());
+
+    db = PostTrans(depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    cmd->ResourceBarrier(1, &db);
+}
+
+// ============================================================
+//  Auto exposure meter
+// ============================================================
+void GhostPost_Exposure(IGhostRHI* rhi, GhostPost& t, int id, const GhostPostSettings& s, float dt)
+{
+    if (!t.ready || !t.aeReady || !s.autoExposure || id < 0 || id >= GHOST_MAX_SURFACES || !t.hdr[id] || !t.aeTex[0][id] || !t.aeTex[1][id]) return;
+    auto* cmd = rhi->GetCmdList();
+    const int rd = t.aeRead[id], wr = rd ^ 1;
+    ID3D12Resource* dst = t.aeTex[wr][id].Get();
+
+    D3D12_RESOURCE_BARRIER b = PostTrans(dst, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cmd->ResourceBarrier(1, &b);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = PostHandle(t.rtvHeap.Get(), AeSlot(id, wr), t.rtvInc);
+    cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+    D3D12_RECT sc = { 0, 0, 1, 1 };
+    cmd->RSSetViewports(1, &vp);
+    cmd->RSSetScissorRects(1, &sc);
+
+    ID3D12DescriptorHeap* heaps[] = { t.srvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetPipelineState(t.aePso.Get());
+    cmd->SetGraphicsRootSignature(t.aeRootSig.Get());
+    D3D12_GPU_DESCRIPTOR_HANDLE h0 = t.srvHeap->GetGPUDescriptorHandleForHeapStart(), h1 = h0;
+    h0.ptr += (UINT64)((unsigned int)id * GHOST_POST_SRV_STRIDE) * t.srvInc;      // the HDR image
+    h1.ptr += (UINT64)AeSlot(id, rd) * t.srvInc;                                   // last frame's exposure
+    cmd->SetGraphicsRootDescriptorTable(0, h0);
+    cmd->SetGraphicsRootDescriptorTable(1, h1);
+    const float k[8] = { s.aeMinEV, s.aeMaxEV, s.aeKey, t.aeHave[id] ? 0.0f : 1.0f, s.aeSpeedUp, s.aeSpeedDown, dt, 0.0f };
+    cmd->SetGraphicsRoot32BitConstants(2, 8, k, 0);
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->DrawInstanced(3, 1, 0, 0);
+
+    b = PostTrans(dst, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    cmd->ResourceBarrier(1, &b);
+    t.aeRead[id] = wr;
+    t.aeHave[id] = true;
 }

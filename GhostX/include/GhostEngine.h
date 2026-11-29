@@ -190,6 +190,17 @@ struct GhostPostInfo
     int   shaftEnabled;
     float shaftIntensity, shaftThreshold, shaftMaxBright, shaftLength, shaftDecay, shaftDarkness, shaftDepthRange;
     int   shaftSteps, shaftOcclusion;
+    int   dofEnabled, dofFocusMode;
+    float dofFocusDist, dofFocusRange, dofAmount, dofMaxRadius;
+    int   dofSamples, dofNear;
+    float dofFocusSpeed;
+    int   mbEnabled;
+    float mbStrength, mbMaxPx;
+    int   mbSamples;
+    int   sharpenEnabled;
+    float sharpenAmount, sharpenRadius;
+    int   autoExposure;
+    float aeMinEV, aeMaxEV, aeSpeedUp, aeSpeedDown, aeKey;
 };
 
 struct GhostSurfaceInfo
@@ -251,6 +262,7 @@ struct GhostWorldInfo
     int   dynRes;
     float dynTargetFps, dynMin, dynMax;
     int   fxInEditor;
+    int   aniso, texMip, lightQuality, reflQuality;
 };
 struct GhostWorldStatsInfo
 {

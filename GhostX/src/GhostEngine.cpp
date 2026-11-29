@@ -132,6 +132,9 @@ static int         g_paintMX = 0, g_paintMY = 0;
 static float       g_flattenH = 0.0f, g_prevU = 0.0f, g_prevV = 0.0f;
 static bool PaintBegin(int x, int y);
 static void OverlayPaintBrush(int rw, int rh);
+static bool ResolveOrbitTarget(const GhostCamera& c, GhostVec3& out);
+static bool TerrainHit(const GhostObject& o, const GhostVec3& ro, const GhostVec3& rd, float& lu, float& lv, GhostVec3& world);
+
 
 static GhostObject* FindObject(int id);
 static int          CurrentFace();
@@ -694,6 +697,13 @@ static float GhostFlicker_Level(const GhostFlickerLayer& f, float t, int lightId
     return f.minLevel + (1.0f - f.minLevel) * v;
 }
 
+// ---- Quality presets (Scene Settings > Quality): 0 low, 1 medium, 2 high, 3 ultra = no limits ----
+static int   EffMaxLights() { static const int k[4] = { 4, 8, 12, 16 }; return k[g_world.lightQuality & 3]; }
+static int   EffShadowFilter(int f) { const int c = g_world.lightQuality & 3; return f > c ? c : f; }
+static int   EffShadowRes() { static const int k[4] = { 512, 1024, 2048, 4096 }; const int c = k[g_world.lightQuality & 3]; return g_scene.shadowRes > c ? c : g_scene.shadowRes; }
+static int   EffProbeResCap() { static const int k[4] = { 0, 1, 2, 2 }; return k[g_world.reflQuality & 3]; }
+static float EffProbeIntervalMul() { static const float k[4] = { 4.0f, 2.0f, 1.0f, 1.0f }; return k[g_world.reflQuality & 3]; }
+static int   AnisoIndex() { const int a = g_world.aniso; return a >= 16 ? 4 : (a >= 8 ? 3 : (a >= 4 ? 2 : (a >= 2 ? 1 : 0))); }
 
 static void BuildSceneCB(const GhostScene& s, GhostSceneCB& out, float timeSec)
 {
@@ -706,13 +716,13 @@ static void BuildSceneCB(const GhostScene& s, GhostSceneCB& out, float timeSec)
         if (m.typeId == GHOST_MOD_SKY) { amb = GhostSky_AmbientIntensity(m, amb); break; }
     for (int i = 0; i < 3; i++)
         out.ambient[i] = s.ambientColor[i] * amb;
-    out.shadowTune[0] = (float)s.shadowFilter;
+    out.shadowTune[0] = (float)EffShadowFilter(s.shadowFilter);
     out.shadowTune[1] = s.shadowSoftness;
     out.shadowTune[2] = s.shadowBias;
     out.shadowTune[3] = s.shadowNormalBias;
     for (const GhostLight& l : s.lights)
     {
-        if (out.lightCount >= GHOST_MAX_LIGHTS) break;
+        if (out.lightCount >= (unsigned int)EffMaxLights()) break;
 
         float yaw = l.yawDeg * d2r, pitch = l.pitchDeg * d2r;
         GhostVec3 fwd = { cosf(pitch) * sinf(yaw), sinf(pitch), cosf(pitch) * cosf(yaw) };
@@ -1773,6 +1783,7 @@ static bool SelectToolActive() { return g_viewCfg.tool == 0; }
 static GhostOverlay      g_ov;
 static float             g_fps = 0.0f;
 static float g_timeSec = 0.0f;       // drives WPO sway
+static float g_lastDt = 0.016f;            // last frame time (clamped), for auto exposure and focus smoothing
 
 static const float kAxisCol[3][4] = { { 0.92f, 0.30f, 0.30f, 1.0f },{ 0.50f, 0.85f, 0.30f, 1.0f },{ 0.30f, 0.55f, 0.95f, 1.0f } };
 static const float kUnitMul[5] = { 1000.0f, 100.0f, 1.0f, 39.3701f, 3.28084f };      // 1 engine unit = 1 metre
@@ -3248,13 +3259,19 @@ static void FreeAllProbes()
     for (auto& kv : g_probeRt) if (kv.second.slot >= 0) GhostProbe_ReleaseSlot(g_rhi, g_pipeline, g_probe, kv.second.slot);
     g_probeRt.clear();
 }
-
+static int EffProbeRes(const GhostVolume& v)
+{
+    int ri = (int)(v.p[PROBE_RES] + 0.5f);
+    ri = ri < 0 ? 0 : (ri > 2 ? 2 : ri);
+    const int cap = EffProbeResCap();
+    return ri < cap ? ri : cap;
+}
 static unsigned int ProbeSignature(const GhostVolume& v)        // everything that changes what a capture looks like
 {
     unsigned int h = 2166136261u;
     auto mix = [&](float f) { unsigned int u; memcpy(&u, &f, 4); h ^= u; h *= 16777619u; };
     mix(v.position.x); mix(v.position.y); mix(v.position.z);
-    mix(v.p[PROBE_RES]); mix(v.p[PROBE_NEAR]); mix(v.p[PROBE_FAR]); mix(v.p[PROBE_SOURCE]); mix(v.p[PROBE_ENV_YAW]);
+    mix((float)EffProbeRes(v)); mix(v.p[PROBE_NEAR]); mix(v.p[PROBE_FAR]); mix(v.p[PROBE_SOURCE]); mix(v.p[PROBE_ENV_YAW]);
     mix((float)v.tex[0]);
     return h;
 }
@@ -3263,8 +3280,12 @@ static bool CaptureProbe(const GhostVolume& v, int slot)
 {
     ProbeCaptureGuard probeGuard;
     static const unsigned int kRes[3] = { 64, 128, 256 };
+    /*
     int ri = (int)(v.p[PROBE_RES] + 0.5f);
     ri = ri < 0 ? 0 : (ri > 2 ? 2 : ri);
+    */
+    const int ri = EffProbeRes(v);
+
     const unsigned int res = kRes[ri];
     const int source = (int)(v.p[PROBE_SOURCE] + 0.5f);          // 0 scene, 1 sky only, 2 custom texture
     if (GhostProbe_EnsureSlot(g_rhi, g_pipeline, g_probe, slot, res) != GHOST_OK) return false;
@@ -3348,7 +3369,7 @@ static void UpdateProbes(float dt)
         else if (realtime)
         {
             r.timer += dt;
-            go = r.timer >= v.p[PROBE_INTERVAL] || !GhostProbe_Valid(g_probe, r.slot);
+            go = r.timer >= v.p[PROBE_INTERVAL] * EffProbeIntervalMul() || !GhostProbe_Valid(g_probe, r.slot);
         }
         else if (r.dirty)
         {
@@ -3735,6 +3756,78 @@ static int BuildOverlayJobs(int vp, const GhostVec3& eye, const GhostVec3& fwd, 
     }
     return n;
 }
+
+// ============================================================
+//  Quality scaling of the post settings, depth of field focus, lens job
+// ============================================================
+static GhostPostSettings QualityPost(GhostPostSettings s)
+{
+    static const float kL[4] = { 0.5f, 0.75f, 1.0f, 1.0f }, kR[4] = { 0.5f, 0.75f, 1.0f, 1.0f };
+    const float lq = kL[g_world.lightQuality & 3], rq = kR[g_world.reflQuality & 3];
+    s.ssaoSamples = (int)((float)s.ssaoSamples * lq + 0.5f);
+    s.ssgiSamples = (int)((float)s.ssgiSamples * lq + 0.5f);
+    s.shaftSteps = (int)((float)s.shaftSteps * lq + 0.5f);
+    s.dofSamples = (int)((float)s.dofSamples * lq + 0.5f);
+    s.mbSamples = (int)((float)s.mbSamples * lq + 0.5f);
+    s.ssrSteps = (int)((float)s.ssrSteps * rq + 0.5f);
+    if ((g_world.lightQuality & 3) == 0) s.ssaoHalfRes = 1;
+    GhostPostSettings_Clamp(s);
+    return s;
+}
+
+static float g_focusDist = 10.0f;
+static bool  g_focusInit = false;
+
+// Distance the lens focuses at. Manual = the setting. Orbit target / screen centre are smoothed so focus pulls instead of snapping.
+static float UpdateFocus(const GhostPostSettings& s, const GhostCamera& cam, const GhostVec3& eye, const GhostVec3& fwd)
+{
+    if (s.dofFocusMode == 0) { g_focusDist = s.dofFocusDist; g_focusInit = true; return g_focusDist; }
+    float target = s.dofFocusDist;
+    bool ok = false;
+    if (s.dofFocusMode == 1)
+    {
+        GhostVec3 t;
+        if (ResolveOrbitTarget(cam, t)) { target = fmaxf((t - eye).Dot(fwd), 0.3f); ok = true; }
+    }
+    else
+    {
+        float best = 1e30f;
+        for (const GhostObject& o : g_scene.objects)
+        {
+            if (!o.visible && g_playState != GhostPlayState::Editing) continue;
+            if (o.tileMap.enabled)
+            {
+                float lu, lv; GhostVec3 wp;
+                if (TerrainHit(o, eye, fwd, lu, lv, wp)) best = fminf(best, (wp - eye).Dot(fwd));
+                continue;
+            }
+            float byw; const GhostMat4 inv = ObjectInverse(o, BillYaw(o, eye, byw));
+            float tt;
+            if (RayAABB(XformPoint(inv, eye, 1.0f), XformPoint(inv, fwd, 0.0f), GhostObject_Min(o), GhostObject_Max(o), tt) && tt < best) best = tt;
+        }
+        if (best < 1e29f) { target = fmaxf(best, 0.3f); ok = true; }
+    }
+    if (!g_focusInit) { g_focusDist = target; g_focusInit = true; }
+    else if (ok) g_focusDist += (target - g_focusDist) * (1.0f - expf(-g_lastDt * s.dofFocusSpeed));
+    return g_focusDist;
+}
+
+static void BuildLensJob(const GhostPostSettings& s, float focus, const GhostSsgiFrame& gf, const GhostMat4& proj,
+    unsigned int rw, unsigned int rh, GhostLensJob& j)
+{
+    memset(&j, 0, sizeof j);
+    const float sc = (float)rh / 1080.0f;                                     // blur sizes are specified at 1080p
+    j.cam[0] = proj.m[0][0]; j.cam[1] = proj.m[1][1]; j.cam[2] = proj.m[0][2]; j.cam[3] = proj.m[1][2];   // jittered: matches the depth buffer
+    j.cam2[0] = proj.m[2][2]; j.cam2[1] = proj.m[2][3]; j.cam2[2] = (float)rw; j.cam2[3] = (float)rh;
+    j.dof[0] = focus; j.dof[1] = s.dofAmount * 24.0f * sc; j.dof[2] = s.dofMaxRadius * sc; j.dof[3] = (float)s.dofSamples;
+    j.dof2[0] = s.dofFocusRange; j.dof2[1] = s.dofEnabled ? 1.0f : 0.0f; j.dof2[2] = s.dofNear ? 1.0f : 0.0f;
+    j.dof2[3] = (float)(g_frameNo % 64u) * 5.588238f;
+    j.mb[0] = s.mbStrength; j.mb[1] = s.mbMaxPx * sc; j.mb[2] = (float)s.mbSamples;
+    j.shp[0] = s.sharpenAmount; j.shp[1] = s.sharpenRadius;
+    memcpy(j.eye, gf.eye, sizeof(float) * 3); memcpy(j.right, gf.right, sizeof(float) * 3);
+    memcpy(j.up, gf.up, sizeof(float) * 3);   memcpy(j.fwd, gf.fwd, sizeof(float) * 3);
+}
+
 // ============================================================
 //  One viewport = one surface + one camera. The GPU is idle between viewports
 //  (EndFrame waits), so the constant buffer slots are simply reused.
@@ -3815,7 +3908,7 @@ static void RenderViewport(int vp)
 
 
     if (GhostPost_Ensure(g_rhi, g_post, vp, rw, rh) != GHOST_OK) return;    // 1x HDR scene color for this viewport
-    const GhostPostSettings postFx = preview ? GhostPostSettings() : EffectivePost(cam->position);   // Post Process Volumes
+    const GhostPostSettings postFx = preview ? GhostPostSettings() : QualityPost(EffectivePost(cam->position));   // Post Process Volumes, then Quality presets
     const bool ssrWant = !preview && g_post.ssrReady && postFx.ssrEnabled;
     GhostPost_SSRUpdateTargets(g_rhi, g_post, vp, ssrWant, rw, rh);        // history exists only while SSR is on
 
@@ -3882,6 +3975,7 @@ static void RenderViewport(int vp)
         GhostProf_Mark(g_rhi, g_prof, GP_SHADOW);
     }
     sceneCB.outP[0] = (float)(int)GhostFmt().mode;  sceneCB.outP[1] = GhostFmt().paperWhite;
+
     GhostUpdateSceneCB(g_pipeline, &sceneCB);
 
     // ---- Draw scene objects (one draw per run of faces that share a material) ----
@@ -4014,6 +4108,24 @@ DrawSceneColor(view, proj, eye, true, overlays, preview, preview ? g_vp[vp].solo
             ID3D12Resource* ssrDep = taa ? g_taa.depth[vp].Get() : g_pipeline->depthBuffers[vp].Get();
             GhostPost_SSRCapture(g_rhi, g_post, vp, hdrRes, ssrDep, rw, rh, v12, p8);
         }
+        // ---- Lens: depth of field, motion blur, sharpen (after the SSR capture, so reflections stay sharp; before the overlay filters) ----
+        if (!preview && g_post.lensReady)
+        {
+            const bool lDof = postFx.dofEnabled != 0, lMb = postFx.mbEnabled != 0, lSharp = postFx.sharpenEnabled != 0;
+            if (lDof || lMb || lSharp)
+            {
+                const float focus = lDof ? (mainView ? UpdateFocus(postFx, *cam, eye, forward)
+                    : (postFx.dofFocusMode == 0 ? postFx.dofFocusDist : g_focusDist)) : postFx.dofFocusDist;
+                GhostLensJob lj;
+                BuildLensJob(postFx, focus, gf, proj, rw, rh, lj);
+                ID3D12Resource* lensDep = taa ? g_taa.depth[vp].Get() : g_pipeline->depthBuffers[vp].Get();
+                GhostPost_ToRT(g_rhi, g_post, vp);
+                GhostPost_Lens(g_rhi, g_post, vp, hdrRes, GhostPost_RTV(g_post, vp), lensDep, rw, rh, lj, gf.vp, lDof, lMb, lSharp);
+                GhostPost_ToSRV(g_rhi, g_post, vp);
+            }
+            else GhostPost_LensTrack(g_post, vp, gf.vp);
+        }
+
         // ---- Overlay Filter FX: on the finished 1x image (after MSAA / TAA resolve), before bloom and the tone map ----
         if (!preview && g_post.fxReady)
         {
@@ -4028,6 +4140,7 @@ DrawSceneColor(view, proj, eye, true, overlays, preview, preview ? g_vp[vp].solo
             }
         }
         const GhostPostSettings postCfg = preview ? GhostPostSettings() : postFx;     // the preview window never blooms
+        GhostPost_Exposure(g_rhi, g_post, vp, postCfg, g_lastDt);       // auto exposure meter (bloom and the tone map read it)
         GhostPost_Bloom(g_rhi, g_post, vp, rw, rh, postCfg);                                // HDR -> bloom chain (only if enabled)
         // ---- Tone map into the destination (offscreen image, or the window back buffer) ----
         D3D12_CPU_DESCRIPTOR_HANDLE destRTV;

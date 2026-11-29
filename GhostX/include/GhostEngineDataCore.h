@@ -31,7 +31,7 @@ void GhostEngine_Tick()
     float dt = (float)(curr.QuadPart - g_prev.QuadPart) / (float)g_freq.QuadPart;
     g_prev = curr;
     g_timeSec = fmodf(g_timeSec + (dt > 0.25f ? 0.25f : dt), 3600.0f);
-
+    g_lastDt = dt > 0.25f ? 0.25f : dt;
     if (dt > 1e-5f)
     {
         const float inst = 1.0f / dt;
@@ -227,9 +227,16 @@ void GhostEngine_Tick()
         PruneMulti();
         if (g_marquee && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) { g_marquee = false; g_mqClickId = 0; }
     }
-    if (g_pipeline->shadowSize != (unsigned int)g_scene.shadowRes)        // shadow resolution changed
-        if (GhostSetShadowSize(g_rhi, g_pipeline, (unsigned int)g_scene.shadowRes) != GHOST_OK)
-            g_scene.shadowRes = (int)g_pipeline->shadowSize;              // could not allocate: keep what works
+
+
+    {
+        static unsigned int s_shadowFailed = 0;
+        const unsigned int wantShadow = (unsigned int)EffShadowRes();            // Lighting Quality can cap it
+        if (g_pipeline->shadowSize != wantShadow && s_shadowFailed != wantShadow)
+            if (GhostSetShadowSize(g_rhi, g_pipeline, wantShadow) != GHOST_OK) s_shadowFailed = wantShadow;   // could not allocate: keep what works
+    }
+
+
     if (g_smaaOn && g_smaa.ready && g_smaa.quality != g_smaaQuality) GhostSMAA_SetQuality(g_rhi, g_smaa, g_smaaQuality);
     GhostMSAA_Apply(g_rhi, g_pipeline, g_msaa,
         (g_taaOn || (GhostFmt().mode == GhostColorMode::SDR && (g_smaaOn || g_fxaaOn))) ? 1 : g_msaaWanted);
@@ -3932,9 +3939,12 @@ void GhostEngine_GetPostSettings(GhostPostInfo* out)
              p.ssaoEnabled, p.ssaoRadius, p.ssaoIntensity, p.ssaoBias, p.ssaoStrength,
              p.ssaoSamples, p.ssaoDirectFade, p.ssaoHalfRes, p.ssaoShowOnly, p.ssaoFadeDist,
              p.ssrEnabled, p.ssrIntensity, p.ssrMaxDistance, p.ssrThickness, p.ssrSteps, p.ssrMaxRoughness, p.ssrEdgeFade,
-              p.ssgiEnabled, p.ssgiIntensity, p.ssgiRadius, p.ssgiSamples, p.ssgiTemporal, p.ssgiFadeDist, p.ssgiShowOnly,
+             p.ssgiEnabled, p.ssgiIntensity, p.ssgiRadius, p.ssgiSamples, p.ssgiTemporal, p.ssgiFadeDist, p.ssgiShowOnly,
              p.shaftEnabled, p.shaftIntensity, p.shaftThreshold, p.shaftMaxBright, p.shaftLength, p.shaftDecay,
-             p.shaftDarkness, p.shaftDepthRange, p.shaftSteps, p.shaftOcclusion };
+             p.shaftDarkness, p.shaftDepthRange, p.shaftSteps, p.shaftOcclusion , p.dofEnabled, p.dofFocusMode,
+             p.dofFocusDist, p.dofFocusRange, p.dofAmount, p.dofMaxRadius, p.dofSamples, p.dofNear, p.dofFocusSpeed,
+             p.mbEnabled, p.mbStrength, p.mbMaxPx, p.mbSamples, p.sharpenEnabled, p.sharpenAmount, p.sharpenRadius,
+             p.autoExposure, p.aeMinEV, p.aeMaxEV, p.aeSpeedUp, p.aeSpeedDown, p.aeKey };
 }
 
 void GhostEngine_SetPostSettings(const GhostPostInfo* in)
@@ -3959,6 +3969,12 @@ void GhostEngine_SetPostSettings(const GhostPostInfo* in)
     p.shaftMaxBright = in->shaftMaxBright; p.shaftLength = in->shaftLength; p.shaftDecay = in->shaftDecay;
     p.shaftDarkness = in->shaftDarkness; p.shaftDepthRange = in->shaftDepthRange;
     p.shaftSteps = in->shaftSteps; p.shaftOcclusion = in->shaftOcclusion;
+    p.dofEnabled = in->dofEnabled; p.dofFocusMode = in->dofFocusMode; p.dofFocusDist = in->dofFocusDist; p.dofFocusRange = in->dofFocusRange;
+    p.dofAmount = in->dofAmount; p.dofMaxRadius = in->dofMaxRadius; p.dofSamples = in->dofSamples; p.dofNear = in->dofNear; p.dofFocusSpeed = in->dofFocusSpeed;
+    p.mbEnabled = in->mbEnabled; p.mbStrength = in->mbStrength; p.mbMaxPx = in->mbMaxPx; p.mbSamples = in->mbSamples;
+    p.sharpenEnabled = in->sharpenEnabled; p.sharpenAmount = in->sharpenAmount; p.sharpenRadius = in->sharpenRadius;
+    p.autoExposure = in->autoExposure; p.aeMinEV = in->aeMinEV; p.aeMaxEV = in->aeMaxEV;
+    p.aeSpeedUp = in->aeSpeedUp; p.aeSpeedDown = in->aeSpeedDown; p.aeKey = in->aeKey;
     GhostPostSettings_Clamp(p);
 }
 
@@ -4180,7 +4196,7 @@ void GhostEngine_GetWorldSettings(GhostWorldInfo* out)
     const GhostWorldCfg& c = g_world;
     *out = { c.streaming, c.lod, c.cull, c.showCells, c.maxLoads, c.loadDist, c.unloadPad, c.msBudget, c.lodDist1, c.lodDist2, c.farPlane, c.nearPlane,
              c.fovOverride, c.cullMarginDeg, c.landCullMode, c.landCullPad, c.landCullSafe, c.landDrawDist, c.lodBias, c.lodForce,
-             c.objDrawDist, c.objFadeLen, c.occlusion, c.occMinDist, c.occMargin, c.dynRes, c.dynTargetFps, c.dynMin, c.dynMax, c.fxInEditor };
+             c.objDrawDist, c.objFadeLen, c.occlusion, c.occMinDist, c.occMargin, c.dynRes, c.dynTargetFps, c.dynMin, c.dynMax, c.fxInEditor, c.aniso, c.texMip, c.lightQuality, c.reflQuality };
 }
 
 void GhostEngine_SetWorldSettings(const GhostWorldInfo* in)
@@ -4197,6 +4213,7 @@ void GhostEngine_SetWorldSettings(const GhostWorldInfo* in)
     c.occlusion = in->occlusion; c.occMinDist = in->occMinDist; c.occMargin = in->occMargin;
     c.dynRes = in->dynRes; c.dynTargetFps = in->dynTargetFps; c.dynMin = in->dynMin; c.dynMax = in->dynMax;
     c.fxInEditor = in->fxInEditor;
+    c.aniso = in->aniso; c.texMip = in->texMip; c.lightQuality = in->lightQuality; c.reflQuality = in->reflQuality;
     GhostWorld_Sanitize(c);
     g_world = c;
     GhostWorld_Save(c);

@@ -38,6 +38,11 @@ struct GhostWorldCfg
     float dynTargetFps = 60.0f;
     float dynMin = 0.6f, dynMax = 1.0f;
     int   fxInEditor = 0;           // 0 = distance fade, occlusion and dynamic resolution only while playing
+    // ---- Phase 3: Quality ----
+    int   aniso = 1;                // 1 off, 2, 4, 8, 16
+    int   texMip = 0;               // 0..4 mip levels dropped
+    int   lightQuality = 3;         // 0 low .. 3 ultra (3 = the scene's own values)
+    int   reflQuality = 3;
 };
 
 struct GhostWorldStats
@@ -82,6 +87,10 @@ inline void GhostWorld_Sanitize(GhostWorldCfg& c)
     c.dynMin = GhostW_Cf(c.dynMin, 0.25f, 1.0f);
     c.dynMax = GhostW_Cf(c.dynMax, c.dynMin, 1.0f);
     c.fxInEditor = c.fxInEditor ? 1 : 0;
+    c.aniso = c.aniso >= 16 ? 16 : (c.aniso >= 8 ? 8 : (c.aniso >= 4 ? 4 : (c.aniso >= 2 ? 2 : 1)));
+    c.texMip = c.texMip < 0 ? 0 : (c.texMip > 4 ? 4 : c.texMip);
+    c.lightQuality = c.lightQuality < 0 ? 0 : (c.lightQuality > 3 ? 3 : c.lightQuality);
+    c.reflQuality = c.reflQuality < 0 ? 0 : (c.reflQuality > 3 ? 3 : c.reflQuality);
 }
 
 // Per-machine settings file (until the settings move into the .ghostscene)
@@ -109,6 +118,7 @@ inline void GhostWorld_Save(const GhostWorldCfg& c)
         c.fovOverride, c.cullMarginDeg, c.landCullMode, c.landCullPad, c.landCullSafe, c.landDrawDist, c.lodBias, c.lodForce);
     fprintf(f, "objDrawDist %g\nobjFadeLen %g\nocclusion %d\noccMinDist %g\noccMargin %g\ndynRes %d\ndynTargetFps %g\ndynMin %g\ndynMax %g\nfxInEditor %d\n",
         c.objDrawDist, c.objFadeLen, c.occlusion, c.occMinDist, c.occMargin, c.dynRes, c.dynTargetFps, c.dynMin, c.dynMax, c.fxInEditor);
+    fprintf(f, "aniso %d\ntexMip %d\nlightQuality %d\nreflQuality %d\n", c.aniso, c.texMip, c.lightQuality, c.reflQuality);
     fclose(f);
 }
 
@@ -152,6 +162,10 @@ inline void GhostWorld_Load(GhostWorldCfg& c)
             else if (!strcmp(key, "dynMin")) c.dynMin = v;
             else if (!strcmp(key, "dynMax")) c.dynMax = v;
             else if (!strcmp(key, "fxInEditor")) c.fxInEditor = (int)v;
+            else if (!strcmp(key, "aniso")) c.aniso = (int)v;
+            else if (!strcmp(key, "texMip")) c.texMip = (int)v;
+            else if (!strcmp(key, "lightQuality")) c.lightQuality = (int)v;
+            else if (!strcmp(key, "reflQuality")) c.reflQuality = (int)v;
         }
         fclose(f);
     }

@@ -73,6 +73,12 @@ Texture2DArray<float> gShadowMap : register(t1);
 TextureCube<float4> gProbe[MAX_PROBES] : register(t2);      // Reflection Captures (descriptor table is contiguous with the shadow map)
 Texture2D<float4> gSsrColor : register(t12);                // last frame's HDR image (gamma-encoded floats)
 Texture2D<float>  gSsrDepth : register(t13);                // last frame's view-space depth (1e6 = sky)
+SamplerState sAn2W : register(s5);  SamplerState sAn2C : register(s6);
+SamplerState sAn4W : register(s7);  SamplerState sAn4C : register(s8);
+SamplerState sAn8W : register(s9);  SamplerState sAn8C : register(s10);
+SamplerState sAn16W : register(s11); SamplerState sAn16C : register(s12);
+
+
 
 cbuffer ObjectBuffer : register(b0)       // same layout as MVPBuffer in GhostVS.hlsl
 {
@@ -148,17 +154,25 @@ float2 Rot2(float2 v, float cs, float sn)
     return float2(cs * v.x - sn * v.y, sn * v.x + cs * v.y);
 }
 
+// Anisotropic filtering (outP.w: 0 off, 1..4 = 2x..16x) and Texture Quality (outP.z: mip levels dropped, scales the gradients)
+float4 AnisoGrad(Texture2D t, float2 uv, float2 dx, float2 dy, bool clampMode)
+{
+    const int lvl = (int)(outP.w + 0.5f);
+    const float s = exp2(outP.z);
+    dx *= s; dy *= s;
+    if (lvl == 1) return clampMode ? t.SampleGrad(sAn2C, uv, dx, dy) : t.SampleGrad(sAn2W, uv, dx, dy);
+    if (lvl == 2) return clampMode ? t.SampleGrad(sAn4C, uv, dx, dy) : t.SampleGrad(sAn4W, uv, dx, dy);
+    if (lvl == 3) return clampMode ? t.SampleGrad(sAn8C, uv, dx, dy) : t.SampleGrad(sAn8W, uv, dx, dy);
+    if (lvl >= 4) return clampMode ? t.SampleGrad(sAn16C, uv, dx, dy) : t.SampleGrad(sAn16W, uv, dx, dy);
+    return clampMode ? t.SampleGrad(sLinClamp, uv, dx, dy) : t.SampleGrad(sLinWrap, uv, dx, dy);
+}
+
 float4 SampleTex(float2 uv, float2 dx, float2 dy, int wrap, int filt)
 {
-    if (filt == 0)
-    {
-        if (wrap == 0) return gTexture.SampleGrad(sLinWrap, uv, dx, dy);
-        return                gTexture.SampleGrad(sLinClamp, uv, dx, dy);
-    }
+    if (filt == 0) return AnisoGrad(gTexture, uv, dx, dy, wrap != 0);
     if (wrap == 0) return gTexture.SampleGrad(sPtWrap, uv, dx, dy);
     return                gTexture.SampleGrad(sPtClamp, uv, dx, dy);
 }
-
 float4 MappedTexel(PSInput input)
 {
     int    mode = (int)(mapParams.x + 0.5f);
@@ -247,7 +261,7 @@ bool HasMap(int k) { return maps[k].x > 0.5f; }
 
 float4 FetchMap(int k, MapUV m)
 {
-    return gTex[(int)(maps[k].x + 0.5f)].SampleGrad(sLinWrap, m.uv, m.dx, m.dy);
+    return AnisoGrad(gTex[(int)(maps[k].x + 0.5f)], m.uv, m.dx, m.dy, false);
 }
 
 float PickChannel(float4 t, float ch)

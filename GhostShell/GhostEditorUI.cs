@@ -258,6 +258,22 @@ namespace GhostShell
         protected override string[] Items => Names;
     }
 
+    internal sealed class FocusModeConverter : FixedListConverter
+    { public static readonly string[] Names = { "Manual distance", "Camera orbit target", "Screen centre (auto)" }; protected override string[] Items => Names; }
+    internal sealed class QualityLevelConverter : FixedListConverter
+    { public static readonly string[] Names = { "Low", "Medium", "High", "Ultra (no limits)" }; protected override string[] Items => Names; }
+    internal sealed class AnisoConverter : FixedListConverter
+    {
+        public static readonly string[] Names = { "Off", "2x", "4x", "8x", "16x" };
+        public static readonly int[] Values = { 1, 2, 4, 8, 16 };
+        protected override string[] Items => Names;
+    }
+    internal sealed class TexQualityConverter : FixedListConverter
+    { public static readonly string[] Names = { "Full", "High (1 mip down)", "Medium (2 mips down)", "Low (3 mips down)", "Very low (4 mips down)" }; protected override string[] Items => Names; }
+
+
+
+
     // One texture map of the selected material slot: texture + amount + channel + invert
     [TypeConverter(typeof(ExpandableObjectConverter))]
     [System.ComponentModel.Editor(typeof(TextureThumbEditor), typeof(System.Drawing.Design.UITypeEditor))]
@@ -2157,6 +2173,94 @@ namespace GhostShell
         public float DynMin { get => GetWorld().dynMin; set { var w = GetWorld(); w.dynMin = value; SetWorld(w); } }
         [Category("Game FX: Dynamic Resolution"), DisplayName("Max Render Scale (0.25-1)")]
         public float DynMax { get => GetWorld().dynMax; set { var w = GetWorld(); w.dynMax = value; SetWorld(w); } }
+
+
+        // ---- Quality (Phase 3, per machine) ----
+        [Category("Quality (this machine)"), DisplayName("Anisotropic Filtering")]
+        [TypeConverter(typeof(AnisoConverter))]
+        public string Aniso
+        {
+            get { int i = Array.IndexOf(AnisoConverter.Values, GetWorld().aniso); return AnisoConverter.Names[i < 0 ? 0 : i]; }
+            set { int i = Array.IndexOf(AnisoConverter.Names, value); if (i >= 0) { var w = GetWorld(); w.aniso = AnisoConverter.Values[i]; SetWorld(w); } }
+        }
+        [Category("Quality (this machine)"), DisplayName("Texture Quality (mip bias, saves bandwidth)")]
+        [TypeConverter(typeof(TexQualityConverter))]
+        public string TextureQuality
+        {
+            get => TexQualityConverter.Names[Math.Clamp(GetWorld().texMip, 0, 4)];
+            set { int i = Array.IndexOf(TexQualityConverter.Names, value); if (i >= 0) { var w = GetWorld(); w.texMip = i; SetWorld(w); } }
+        }
+        [Category("Quality (this machine)"), DisplayName("Lighting Quality (lights, shadow res + filter cap, AO / GI / shaft samples)")]
+        [TypeConverter(typeof(QualityLevelConverter))]
+        public string LightingQuality
+        {
+            get => QualityLevelConverter.Names[Math.Clamp(GetWorld().lightQuality, 0, 3)];
+            set { int i = Array.IndexOf(QualityLevelConverter.Names, value); if (i >= 0) { var w = GetWorld(); w.lightQuality = i; SetWorld(w); } }
+        }
+        [Category("Quality (this machine)"), DisplayName("Reflection Quality (probe resolution + rate, SSR steps)")]
+        [TypeConverter(typeof(QualityLevelConverter))]
+        public string ReflectionQuality
+        {
+            get => QualityLevelConverter.Names[Math.Clamp(GetWorld().reflQuality, 0, 3)];
+            set { int i = Array.IndexOf(QualityLevelConverter.Names, value); if (i >= 0) { var w = GetWorld(); w.reflQuality = i; SetWorld(w); } }
+        }
+
+        // ---- Depth of Field ----
+        [Category("Lens: Depth of Field"), DisplayName("DOF Enabled")]
+        public bool DofEnabled { get => GetPost().dofEnabled != 0; set { var p = GetPost(); p.dofEnabled = value ? 1 : 0; SetPost(p); } }
+        [Category("Lens: Depth of Field"), DisplayName("Focus Mode")]
+        [TypeConverter(typeof(FocusModeConverter))]
+        public string DofFocusMode
+        {
+            get => FocusModeConverter.Names[Math.Clamp(GetPost().dofFocusMode, 0, 2)];
+            set { int i = Array.IndexOf(FocusModeConverter.Names, value); if (i >= 0) { var p = GetPost(); p.dofFocusMode = i; SetPost(p); } }
+        }
+        [Category("Lens: Depth of Field"), DisplayName("Focus Distance (m, Manual / fallback)")]
+        public float DofFocusDist { get => GetPost().dofFocusDist; set { var p = GetPost(); p.dofFocusDist = value; SetPost(p); } }
+        [Category("Lens: Depth of Field"), DisplayName("In-Focus Range (m)")]
+        public float DofFocusRange { get => GetPost().dofFocusRange; set { var p = GetPost(); p.dofFocusRange = value; SetPost(p); } }
+        [Category("Lens: Depth of Field"), DisplayName("Blur Amount (0-5)")]
+        public float DofAmount { get => GetPost().dofAmount; set { var p = GetPost(); p.dofAmount = value; SetPost(p); } }
+        [Category("Lens: Depth of Field"), DisplayName("Max Blur Radius (px at 1080p)")]
+        public float DofMaxRadius { get => GetPost().dofMaxRadius; set { var p = GetPost(); p.dofMaxRadius = value; SetPost(p); } }
+        [Category("Lens: Depth of Field"), DisplayName("Quality (samples, 8-48)")]
+        public int DofSamples { get => GetPost().dofSamples; set { var p = GetPost(); p.dofSamples = value; SetPost(p); } }
+        [Category("Lens: Depth of Field"), DisplayName("Blur Foreground (in front of the focus)")]
+        public bool DofNear { get => GetPost().dofNear != 0; set { var p = GetPost(); p.dofNear = value ? 1 : 0; SetPost(p); } }
+        [Category("Lens: Depth of Field"), DisplayName("Auto Focus Speed (0.5-50)")]
+        public float DofFocusSpeed { get => GetPost().dofFocusSpeed; set { var p = GetPost(); p.dofFocusSpeed = value; SetPost(p); } }
+
+        // ---- Motion Blur ----
+        [Category("Lens: Motion Blur"), DisplayName("Camera Motion Blur Enabled")]
+        public bool MbEnabled { get => GetPost().mbEnabled != 0; set { var p = GetPost(); p.mbEnabled = value ? 1 : 0; SetPost(p); } }
+        [Category("Lens: Motion Blur"), DisplayName("Strength (0-2, shutter)")]
+        public float MbStrength { get => GetPost().mbStrength; set { var p = GetPost(); p.mbStrength = value; SetPost(p); } }
+        [Category("Lens: Motion Blur"), DisplayName("Max Blur (px at 1080p)")]
+        public float MbMaxPx { get => GetPost().mbMaxPx; set { var p = GetPost(); p.mbMaxPx = value; SetPost(p); } }
+        [Category("Lens: Motion Blur"), DisplayName("Quality (samples, 4-24)")]
+        public int MbSamples { get => GetPost().mbSamples; set { var p = GetPost(); p.mbSamples = value; SetPost(p); } }
+
+        // ---- Sharpen ----
+        [Category("Lens: Sharpen"), DisplayName("Sharpen Enabled")]
+        public bool SharpenEnabled { get => GetPost().sharpenEnabled != 0; set { var p = GetPost(); p.sharpenEnabled = value ? 1 : 0; SetPost(p); } }
+        [Category("Lens: Sharpen"), DisplayName("Amount (0-1)")]
+        public float SharpenAmount { get => GetPost().sharpenAmount; set { var p = GetPost(); p.sharpenAmount = value; SetPost(p); } }
+        [Category("Lens: Sharpen"), DisplayName("Radius (px, 0.5-2)")]
+        public float SharpenRadius { get => GetPost().sharpenRadius; set { var p = GetPost(); p.sharpenRadius = value; SetPost(p); } }
+
+        // ---- Auto exposure (Exposure EV under Post Processing stays as the compensation) ----
+        [Category("Exposure (Auto)"), DisplayName("Auto Exposure Enabled (Exposure EV above becomes the compensation)")]
+        public bool AutoExposure { get => GetPost().autoExposure != 0; set { var p = GetPost(); p.autoExposure = value ? 1 : 0; SetPost(p); } }
+        [Category("Exposure (Auto)"), DisplayName("Min EV (-8 to 8)")]
+        public float AeMinEV { get => GetPost().aeMinEV; set { var p = GetPost(); p.aeMinEV = value; SetPost(p); } }
+        [Category("Exposure (Auto)"), DisplayName("Max EV (-8 to 8)")]
+        public float AeMaxEV { get => GetPost().aeMaxEV; set { var p = GetPost(); p.aeMaxEV = value; SetPost(p); } }
+        [Category("Exposure (Auto)"), DisplayName("Adapt To Dark Speed (0.1-20)")]
+        public float AeSpeedUp { get => GetPost().aeSpeedUp; set { var p = GetPost(); p.aeSpeedUp = value; SetPost(p); } }
+        [Category("Exposure (Auto)"), DisplayName("Adapt To Bright Speed (0.1-20)")]
+        public float AeSpeedDown { get => GetPost().aeSpeedDown; set { var p = GetPost(); p.aeSpeedDown = value; SetPost(p); } }
+        [Category("Exposure (Auto)"), DisplayName("Target Grey (key, 0.05-0.6)")]
+        public float AeKey { get => GetPost().aeKey; set { var p = GetPost(); p.aeKey = value; SetPost(p); } }
 
 
         [Category("World / Landscape"), DisplayName("Status"), ReadOnly(true)]

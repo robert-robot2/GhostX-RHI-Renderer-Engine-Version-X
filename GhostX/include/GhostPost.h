@@ -32,6 +32,19 @@ struct GhostFxCB                                        // mirrors cbuffer FxCB 
 static_assert(sizeof(GhostFxCB) % 16 == 0 && sizeof(GhostFxCB) <= GHOST_FX_CB_STRIDE, "GhostFxCB layout");
 struct GhostFxJob { GhostFxCB cb; int tex[4]; };
 
+// ---- Lens: depth of field, camera motion blur, sharpen (Phase 3) ----
+struct GhostLensJob                                     // 56 floats = the root constants of the lens passes
+{
+    float cam[4], cam2[4];        // p00 p11 p02 p12 / p22 p23 width height
+    float dof[4];                 // x focus distance, y blur px at full error, z max radius px, w taps
+    float dof2[4];                // x in-focus range, y on, z near blur on, w noise offset
+    float mb[4];                  // x strength, y max px, z taps
+    float shp[4];                 // x amount, y radius px
+    float eye[4], right[4], up[4], fwd[4];
+    float prevVP[16];             // filled by GhostPost_Lens
+};
+static_assert(sizeof(GhostLensJob) == 56 * sizeof(float), "GhostLensJob must be 56 floats");
+
 struct GhostPost
 {
     bool ready = false;
@@ -91,6 +104,21 @@ struct GhostPost
     unsigned int                 fxSrvInc = 0;
     ComPtr<ID3D12Resource>       fxCB;                         // one constant buffer slot per surface and pass
     void* fxCBMapped = nullptr;
+    // ---- Lens (optional: lensReady stays false if its shader fails) ----
+    bool                         lensReady = false;
+    ComPtr<ID3D12RootSignature>  lensRootSig;
+    ComPtr<ID3D12PipelineState>  lensDofPso, lensMbPso, lensSharpPso;
+    ComPtr<ID3D12DescriptorHeap> lensSrvHeap;                       // per surface: [depth, scene copy]
+    unsigned int                 lensSrvInc = 0;
+    float                        lensPrevVP[GHOST_MAX_SURFACES][16] = {};
+    bool                         lensHave[GHOST_MAX_SURFACES] = {};
+    // ---- Auto exposure (optional) ----
+    bool                         aeReady = false;
+    ComPtr<ID3D12RootSignature>  aeRootSig;
+    ComPtr<ID3D12PipelineState>  aePso;
+    ComPtr<ID3D12Resource>       aeTex[2][GHOST_MAX_SURFACES];      // 1x1 R32F, log2 exposure multiplier (ping-pong)
+    int                          aeRead[GHOST_MAX_SURFACES] = {};
+    bool                         aeHave[GHOST_MAX_SURFACES] = {};
 };
 
 GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t);
@@ -155,3 +183,14 @@ inline void GhostPost_SSGIReset(GhostPost& t) { for (int i = 0; i < GHOST_MAX_SU
 void GhostPost_Overlay(IGhostRHI* rhi, GhostPipeline* p, GhostPost& t, int id, ID3D12Resource* color,
     D3D12_CPU_DESCRIPTOR_HANDLE colorRTV, ID3D12Resource* depth, unsigned int w, unsigned int h,
     const GhostFxJob* jobs, int count);
+
+// Depth of field -> motion blur -> sharpen, each as its own pass on the finished 1x image. Same contract as GhostPost_Overlay.
+// vpClean = proj * view (unjittered): used for the next frame's motion vectors.
+void GhostPost_Lens(IGhostRHI* rhi, GhostPost& t, int id, ID3D12Resource* color, D3D12_CPU_DESCRIPTOR_HANDLE colorRTV,
+    ID3D12Resource* depth, unsigned int w, unsigned int h, GhostLensJob job, const float* vpClean, bool dof, bool mb, bool sharp);
+inline void GhostPost_LensTrack(GhostPost& t, int id, const float* vp16)   // keeps the previous matrix fresh while the lens is off
+{
+    if (id >= 0 && id < GHOST_MAX_SURFACES) { memcpy(t.lensPrevVP[id], vp16, sizeof(float) * 16); t.lensHave[id] = true; }
+}
+// Measures the scene brightness into a 1x1 target (call with the HDR in PIXEL_SHADER_RESOURCE, before Bloom / Tonemap)
+void GhostPost_Exposure(IGhostRHI* rhi, GhostPost& t, int id, const GhostPostSettings& s, float dt);

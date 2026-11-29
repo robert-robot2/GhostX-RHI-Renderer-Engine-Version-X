@@ -1027,6 +1027,28 @@ struct GhostPostSettings
     float shaftDepthRange = 80.0f;    // geometry farther than this never blocks (the camera far plane is 100)
     int   shaftSteps = 48;            // 8 .. 128
     int   shaftOcclusion = 1;         // 1 = use depth so trees block the rays
+    // ---- Lens (Phase 3) ----
+    int   dofEnabled = 0;
+    int   dofFocusMode = 0;            // 0 manual distance, 1 camera orbit target, 2 screen centre
+    float dofFocusDist = 10.0f;
+    float dofFocusRange = 2.0f;        // in-focus band, world units
+    float dofAmount = 1.0f;            // 0..5
+    float dofMaxRadius = 14.0f;        // pixels at 1080p
+    int   dofSamples = 16;             // 8..48
+    int   dofNear = 1;                 // blur things in front of the focus too
+    float dofFocusSpeed = 6.0f;        // auto focus follow speed
+    int   mbEnabled = 0;
+    float mbStrength = 0.5f;           // fraction of the frame's camera motion
+    float mbMaxPx = 24.0f;
+    int   mbSamples = 12;              // 4..24
+    int   sharpenEnabled = 0;
+    float sharpenAmount = 0.35f;
+    float sharpenRadius = 1.0f;        // pixels
+    int   autoExposure = 0;
+    float aeMinEV = -2.0f, aeMaxEV = 4.0f;
+    float aeSpeedUp = 1.5f;            // adapting to darkness (per second)
+    float aeSpeedDown = 3.0f;          // adapting to brightness
+    float aeKey = 0.18f;               // the grey the average scene brightness is pulled to
 };
 
 inline void GhostPostSettings_Clamp(GhostPostSettings& p)
@@ -1076,6 +1098,28 @@ inline void GhostPostSettings_Clamp(GhostPostSettings& p)
     p.shaftDepthRange = cf(p.shaftDepthRange, 1.0f, 1000.0f);
     p.shaftSteps = p.shaftSteps < 8 ? 8 : (p.shaftSteps > 128 ? 128 : p.shaftSteps);
     p.shaftOcclusion = p.shaftOcclusion ? 1 : 0;
+    p.dofEnabled = p.dofEnabled ? 1 : 0;
+    p.dofFocusMode = p.dofFocusMode < 0 ? 0 : (p.dofFocusMode > 2 ? 2 : p.dofFocusMode);
+    p.dofFocusDist = cf(p.dofFocusDist, 0.3f, 10000.0f);
+    p.dofFocusRange = cf(p.dofFocusRange, 0.0f, 1000.0f);
+    p.dofAmount = cf(p.dofAmount, 0.0f, 5.0f);
+    p.dofMaxRadius = cf(p.dofMaxRadius, 1.0f, 40.0f);
+    p.dofSamples = p.dofSamples < 8 ? 8 : (p.dofSamples > 48 ? 48 : p.dofSamples);
+    p.dofNear = p.dofNear ? 1 : 0;
+    p.dofFocusSpeed = cf(p.dofFocusSpeed, 0.5f, 50.0f);
+    p.mbEnabled = p.mbEnabled ? 1 : 0;
+    p.mbStrength = cf(p.mbStrength, 0.0f, 2.0f);
+    p.mbMaxPx = cf(p.mbMaxPx, 1.0f, 64.0f);
+    p.mbSamples = p.mbSamples < 4 ? 4 : (p.mbSamples > 24 ? 24 : p.mbSamples);
+    p.sharpenEnabled = p.sharpenEnabled ? 1 : 0;
+    p.sharpenAmount = cf(p.sharpenAmount, 0.0f, 1.0f);
+    p.sharpenRadius = cf(p.sharpenRadius, 0.5f, 2.0f);
+    p.autoExposure = p.autoExposure ? 1 : 0;
+    p.aeMinEV = cf(p.aeMinEV, -8.0f, 8.0f);
+    p.aeMaxEV = cf(p.aeMaxEV, p.aeMinEV, 8.0f);
+    p.aeSpeedUp = cf(p.aeSpeedUp, 0.1f, 20.0f);
+    p.aeSpeedDown = cf(p.aeSpeedDown, 0.1f, 20.0f);
+    p.aeKey = cf(p.aeKey, 0.05f, 0.6f);
 }
 
 // ---- Global fog + volumetric lighting (scene settings) ----

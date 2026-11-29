@@ -1239,7 +1239,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
     rp[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;        // the vertex shader samples the WPO map too
 
     // s0 linear/wrap, s1 linear/clamp, s2 point/wrap, s3 point/clamp
-    D3D12_STATIC_SAMPLER_DESC samplers[5] = {};
+    D3D12_STATIC_SAMPLER_DESC samplers[13] = {};
     const D3D12_FILTER filters[4] = {
         D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
         D3D12_FILTER_MIN_MAG_MIP_POINT,  D3D12_FILTER_MIN_MAG_MIP_POINT };
@@ -1267,10 +1267,19 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
     samplers[4].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
     samplers[4].ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
     samplers[4].ShaderRegister = 4;
+    for (int k = 0; k < 4; k++)                                   // s5..s12: anisotropic 2x / 4x / 8x / 16x, each wrap then clamp
+        for (int c = 0; c < 2; c++)
+        {
+            D3D12_STATIC_SAMPLER_DESC& a = samplers[5 + k * 2 + c];
+            a = samplers[c];                                      // linear wrap / linear clamp
+            a.Filter = D3D12_FILTER_ANISOTROPIC;
+            a.MaxAnisotropy = 2u << k;
+            a.ShaderRegister = (UINT)(5 + k * 2 + c);
+        }
     D3D12_ROOT_SIGNATURE_DESC rsd = {};
     rsd.NumParameters = 5;
     rsd.pParameters = rp;
-    rsd.NumStaticSamplers = 5;
+    rsd.NumStaticSamplers = 13;
     rsd.pStaticSamplers = samplers;
     rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 

@@ -292,6 +292,17 @@ namespace GhostShell
         public int shaftEnabled;
         public float shaftIntensity, shaftThreshold, shaftMaxBright, shaftLength, shaftDecay, shaftDarkness, shaftDepthRange;
         public int shaftSteps, shaftOcclusion;
+        public int dofEnabled, dofFocusMode;
+        public float dofFocusDist, dofFocusRange, dofAmount, dofMaxRadius;
+        public int dofSamples, dofNear;
+        public float dofFocusSpeed;
+        public int mbEnabled;
+        public float mbStrength, mbMaxPx;
+        public int mbSamples;
+        public int sharpenEnabled;
+        public float sharpenAmount, sharpenRadius;
+        public int autoExposure;
+        public float aeMinEV, aeMaxEV, aeSpeedUp, aeSpeedDown, aeKey;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -339,6 +350,7 @@ namespace GhostShell
         public int dynRes;
         public float dynTargetFps, dynMin, dynMax;
         public int fxInEditor;
+        public int aniso, texMip, lightQuality, reflQuality;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct GhostWorldStatsInfo

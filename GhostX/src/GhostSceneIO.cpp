@@ -362,6 +362,14 @@ bool GhostScene_Save(const GhostScene& s, const std::string& root, const std::st
 { "maxBright", s.post.shaftMaxBright },{ "length", s.post.shaftLength },{ "decay", s.post.shaftDecay },
 { "darkness", s.post.shaftDarkness },{ "depthRange", s.post.shaftDepthRange },{ "steps", s.post.shaftSteps },
 { "occlusion", s.post.shaftOcclusion } };
+        j["post"]["lens"] = json{
+    { "dof", json{ { "enabled", s.post.dofEnabled },{ "mode", s.post.dofFocusMode },{ "dist", s.post.dofFocusDist },{ "range", s.post.dofFocusRange },
+                   { "amount", s.post.dofAmount },{ "maxRadius", s.post.dofMaxRadius },{ "samples", s.post.dofSamples },{ "near", s.post.dofNear },{ "speed", s.post.dofFocusSpeed } } },
+    { "motionBlur", json{ { "enabled", s.post.mbEnabled },{ "strength", s.post.mbStrength },{ "maxPx", s.post.mbMaxPx },{ "samples", s.post.mbSamples } } },
+    { "sharpen", json{ { "enabled", s.post.sharpenEnabled },{ "amount", s.post.sharpenAmount },{ "radius", s.post.sharpenRadius } } },
+    { "autoExposure", json{ { "enabled", s.post.autoExposure },{ "minEV", s.post.aeMinEV },{ "maxEV", s.post.aeMaxEV },
+                            { "speedUp", s.post.aeSpeedUp },{ "speedDown", s.post.aeSpeedDown },{ "key", s.post.aeKey } } } };
+
 
         std::set<int> saved, used;
         CollectUsedTextures(s, used);
@@ -884,7 +892,36 @@ bool GhostScene_Load(GhostScene& s, const std::string& root, const std::string& 
                 s.post.shaftSteps = jh.value("steps", 48);
                 s.post.shaftOcclusion = jh.value("occlusion", 1);
             }
-
+            if (jp.contains("lens") && jp["lens"].is_object())
+            {
+                const json& jl = jp["lens"];
+                GhostPostSettings& P = s.post;
+                if (jl.contains("dof") && jl["dof"].is_object())
+                {
+                    const json& d = jl["dof"];
+                    P.dofEnabled = d.value("enabled", P.dofEnabled); P.dofFocusMode = d.value("mode", P.dofFocusMode);
+                    P.dofFocusDist = d.value("dist", P.dofFocusDist); P.dofFocusRange = d.value("range", P.dofFocusRange);
+                    P.dofAmount = d.value("amount", P.dofAmount); P.dofMaxRadius = d.value("maxRadius", P.dofMaxRadius);
+                    P.dofSamples = d.value("samples", P.dofSamples); P.dofNear = d.value("near", P.dofNear); P.dofFocusSpeed = d.value("speed", P.dofFocusSpeed);
+                }
+                if (jl.contains("motionBlur") && jl["motionBlur"].is_object())
+                {
+                    const json& d = jl["motionBlur"];
+                    P.mbEnabled = d.value("enabled", P.mbEnabled); P.mbStrength = d.value("strength", P.mbStrength);
+                    P.mbMaxPx = d.value("maxPx", P.mbMaxPx); P.mbSamples = d.value("samples", P.mbSamples);
+                }
+                if (jl.contains("sharpen") && jl["sharpen"].is_object())
+                {
+                    const json& d = jl["sharpen"];
+                    P.sharpenEnabled = d.value("enabled", P.sharpenEnabled); P.sharpenAmount = d.value("amount", P.sharpenAmount); P.sharpenRadius = d.value("radius", P.sharpenRadius);
+                }
+                if (jl.contains("autoExposure") && jl["autoExposure"].is_object())
+                {
+                    const json& d = jl["autoExposure"];
+                    P.autoExposure = d.value("enabled", P.autoExposure); P.aeMinEV = d.value("minEV", P.aeMinEV); P.aeMaxEV = d.value("maxEV", P.aeMaxEV);
+                    P.aeSpeedUp = d.value("speedUp", P.aeSpeedUp); P.aeSpeedDown = d.value("speedDown", P.aeSpeedDown); P.aeKey = d.value("key", P.aeKey);
+                }
+            }
             GhostPostSettings_Clamp(s.post);
         }
 
@@ -1395,6 +1432,12 @@ unsigned int GhostScene_Hash(const GhostScene& s)
     I(s.post.shaftEnabled); F(s.post.shaftIntensity); F(s.post.shaftThreshold); F(s.post.shaftMaxBright);
     F(s.post.shaftLength); F(s.post.shaftDecay); F(s.post.shaftDarkness); F(s.post.shaftDepthRange);
     I(s.post.shaftSteps); I(s.post.shaftOcclusion);
+    I(s.post.dofEnabled); I(s.post.dofFocusMode); F(s.post.dofFocusDist); F(s.post.dofFocusRange); F(s.post.dofAmount); F(s.post.dofMaxRadius);
+    I(s.post.dofSamples); I(s.post.dofNear); F(s.post.dofFocusSpeed);
+    I(s.post.mbEnabled); F(s.post.mbStrength); F(s.post.mbMaxPx); I(s.post.mbSamples);
+    I(s.post.sharpenEnabled); F(s.post.sharpenAmount); F(s.post.sharpenRadius);
+    I(s.post.autoExposure); F(s.post.aeMinEV); F(s.post.aeMaxEV); F(s.post.aeSpeedUp); F(s.post.aeSpeedDown); F(s.post.aeKey);
+
 
     {
         const GhostFogSettings& f = s.fog;
