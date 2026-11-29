@@ -20,6 +20,24 @@ struct GhostWorldCfg
     float lodDist2 = 160.0f;    // ... and to quarter resolution beyond this
     float farPlane = 100.0f;    // view distance
     float nearPlane = 0.1f;
+    // ---- Phase 2: Game FX ----
+    float fovOverride = 0.0f;       // main view FOV, 0 = the camera's own
+    float cullMarginDeg = 6.0f;     // frustum culling is widened by this (fixes pop-out at the screen edges)
+    int   landCullMode = 2;         // 0 off, 1 whole cells only, 2 cells + row bands
+    float landCullPad = 6.0f;       // world units of padding on terrain boxes
+    float landCullSafe = 25.0f;     // terrain closer than this to the camera is never culled
+    float landDrawDist = 0.0f;      // 0 = view distance
+    float lodBias = 1.0f;           // multiplies the LOD distances
+    int   lodForce = -1;            // -1 auto, 0..2 = force that LOD
+    float objDrawDist = 0.0f;       // default object draw distance, 0 = off
+    float objFadeLen = 15.0f;       // the last part of the draw distance dissolves
+    int   occlusion = 0;
+    float occMinDist = 20.0f;
+    float occMargin = 0.5f;
+    int   dynRes = 0;
+    float dynTargetFps = 60.0f;
+    float dynMin = 0.6f, dynMax = 1.0f;
+    int   fxInEditor = 0;           // 0 = distance fade, occlusion and dynamic resolution only while playing
 };
 
 struct GhostWorldStats
@@ -27,6 +45,8 @@ struct GhostWorldStats
     int cells = 0, resident = 0, starved = 0, loadsLast = 0, cellsDrawn = 0;
     int bandsDrawn = 0, bandsCulled = 0, trisDrawn = 0, objectsCulled = 0;
     float lastLoadMs = 0.0f;
+    int objectsOccluded = 0, objectsDistCulled = 0;
+    float renderScale = 1.0f;
 };
 
 inline float GhostW_Cf(float v, float lo, float hi) { return v != v ? lo : (v < lo ? lo : (v > hi ? hi : v)); }
@@ -44,6 +64,24 @@ inline void GhostWorld_Sanitize(GhostWorldCfg& c)
     c.farPlane = GhostW_Cf(c.farPlane, 20.0f, 3000.0f);
     c.nearPlane = GhostW_Cf(c.nearPlane, 0.02f, 5.0f);
     if (c.nearPlane > c.farPlane * 0.1f) c.nearPlane = c.farPlane * 0.1f;
+    c.fovOverride = c.fovOverride > 0.0f ? GhostW_Cf(c.fovOverride, 20.0f, 120.0f) : 0.0f;
+    c.cullMarginDeg = GhostW_Cf(c.cullMarginDeg, 0.0f, 40.0f);
+    c.landCullMode = c.landCullMode < 0 ? 0 : (c.landCullMode > 2 ? 2 : c.landCullMode);
+    c.landCullPad = GhostW_Cf(c.landCullPad, 0.0f, 200.0f);
+    c.landCullSafe = GhostW_Cf(c.landCullSafe, 0.0f, 1000.0f);
+    c.landDrawDist = GhostW_Cf(c.landDrawDist, 0.0f, 10000.0f);
+    c.lodBias = GhostW_Cf(c.lodBias, 0.1f, 10.0f);
+    c.lodForce = c.lodForce < -1 ? -1 : (c.lodForce > 2 ? 2 : c.lodForce);
+    c.objDrawDist = GhostW_Cf(c.objDrawDist, 0.0f, 100000.0f);
+    c.objFadeLen = GhostW_Cf(c.objFadeLen, 0.1f, 1000.0f);
+    c.occlusion = c.occlusion ? 1 : 0;
+    c.occMinDist = GhostW_Cf(c.occMinDist, 0.0f, 1000.0f);
+    c.occMargin = GhostW_Cf(c.occMargin, 0.0f, 10.0f);
+    c.dynRes = c.dynRes ? 1 : 0;
+    c.dynTargetFps = GhostW_Cf(c.dynTargetFps, 20.0f, 240.0f);
+    c.dynMin = GhostW_Cf(c.dynMin, 0.25f, 1.0f);
+    c.dynMax = GhostW_Cf(c.dynMax, c.dynMin, 1.0f);
+    c.fxInEditor = c.fxInEditor ? 1 : 0;
 }
 
 // Per-machine settings file (until the settings move into the .ghostscene)
@@ -67,6 +105,10 @@ inline void GhostWorld_Save(const GhostWorldCfg& c)
     fprintf(f, "streaming %d\nlod %d\ncull %d\nshowCells %d\nmaxLoads %d\n", c.streaming, c.lod, c.cull, c.showCells, c.maxLoads);
     fprintf(f, "loadDist %g\nunloadPad %g\nmsBudget %g\nlodDist1 %g\nlodDist2 %g\nfarPlane %g\nnearPlane %g\n",
         c.loadDist, c.unloadPad, c.msBudget, c.lodDist1, c.lodDist2, c.farPlane, c.nearPlane);
+    fprintf(f, "fovOverride %g\ncullMarginDeg %g\nlandCullMode %d\nlandCullPad %g\nlandCullSafe %g\nlandDrawDist %g\nlodBias %g\nlodForce %d\n",
+        c.fovOverride, c.cullMarginDeg, c.landCullMode, c.landCullPad, c.landCullSafe, c.landDrawDist, c.lodBias, c.lodForce);
+    fprintf(f, "objDrawDist %g\nobjFadeLen %g\nocclusion %d\noccMinDist %g\noccMargin %g\ndynRes %d\ndynTargetFps %g\ndynMin %g\ndynMax %g\nfxInEditor %d\n",
+        c.objDrawDist, c.objFadeLen, c.occlusion, c.occMinDist, c.occMargin, c.dynRes, c.dynTargetFps, c.dynMin, c.dynMax, c.fxInEditor);
     fclose(f);
 }
 
@@ -92,6 +134,24 @@ inline void GhostWorld_Load(GhostWorldCfg& c)
             else if (!strcmp(key, "lodDist2")) c.lodDist2 = v;
             else if (!strcmp(key, "farPlane")) c.farPlane = v;
             else if (!strcmp(key, "nearPlane")) c.nearPlane = v;
+            else if (!strcmp(key, "fovOverride")) c.fovOverride = v;
+            else if (!strcmp(key, "cullMarginDeg")) c.cullMarginDeg = v;
+            else if (!strcmp(key, "landCullMode")) c.landCullMode = (int)v;
+            else if (!strcmp(key, "landCullPad")) c.landCullPad = v;
+            else if (!strcmp(key, "landCullSafe")) c.landCullSafe = v;
+            else if (!strcmp(key, "landDrawDist")) c.landDrawDist = v;
+            else if (!strcmp(key, "lodBias")) c.lodBias = v;
+            else if (!strcmp(key, "lodForce")) c.lodForce = (int)v;
+            else if (!strcmp(key, "objDrawDist")) c.objDrawDist = v;
+            else if (!strcmp(key, "objFadeLen")) c.objFadeLen = v;
+            else if (!strcmp(key, "occlusion")) c.occlusion = (int)v;
+            else if (!strcmp(key, "occMinDist")) c.occMinDist = v;
+            else if (!strcmp(key, "occMargin")) c.occMargin = v;
+            else if (!strcmp(key, "dynRes")) c.dynRes = (int)v;
+            else if (!strcmp(key, "dynTargetFps")) c.dynTargetFps = v;
+            else if (!strcmp(key, "dynMin")) c.dynMin = v;
+            else if (!strcmp(key, "dynMax")) c.dynMax = v;
+            else if (!strcmp(key, "fxInEditor")) c.fxInEditor = (int)v;
         }
         fclose(f);
     }

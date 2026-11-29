@@ -191,6 +191,28 @@ static const GhostParamDesc kSkyParams[] =
         P_FLOAT("Subsurface Scattering", "Sun Subsurface", 0.6f, 0.0f, 2.0f),
         P_COLOR("Subsurface Color", "Sun Subsurface", 1.0f, 0.25f, 0.05f),
 
+        P_FLOAT("Sun Glare Opacity", "Sun Glare", 1.0f, 0.0f, 1.0f),
+        P_FLOAT("Moon Glare Opacity", "Moon Glare", 1.0f, 0.0f, 1.0f),
+        P_BOOL("Glare Behind Clouds", "Clouds", 1.0f),
+        P_ENUM("Time Animation", "Time", 1.0f, "Paused|Play Mode Only|Editor And Play Mode"),
+        P_ENUM("Cloud Animation", "Cloud Movement", 1.0f, "Paused|Play Mode Only|Editor And Play Mode"),
+
+        P_BOOL("Star Layer Enabled", "Star Layer", 0.0f),
+        P_FLOAT("Star Opacity", "Star Layer", 1.0f, 0.0f, 1.0f),
+        P_FLOAT("Star Brightness", "Star Layer", 1.5f, 0.0f, 8.0f),
+        P_FLOAT("Star Density (grid, 12-120)", "Star Layer", 40.0f, 12.0f, 120.0f),
+        P_FLOAT("Star Size (cells)", "Star Layer", 0.045f, 0.01f, 0.12f),
+        P_FLOAT("Star Cluster Amount", "Star Layer", 0.35f, 0.0f, 1.0f),
+        P_FLOAT("Star Cluster Scale", "Star Layer", 3.0f, 0.5f, 12.0f),
+        P_COLOR("Star Color", "Star Layer", 0.90f, 0.93f, 1.0f),
+        P_FLOAT("Star Sparkle Amount", "Star Layer", 0.5f, 0.0f, 1.0f),
+        P_FLOAT("Star Sparkle Speed", "Star Layer", 1.5f, 0.0f, 10.0f),
+        P_FLOAT("Star Sparkle Glare Amount", "Star Layer", 0.6f, 0.0f, 3.0f),
+        P_FLOAT("Star Light Ray Amount", "Star Layer", 0.5f, 0.0f, 3.0f),
+        P_FLOAT("Glare Bleed Through Clouds", "Clouds", 0.35f, 0.0f, 1.0f),
+        P_FLOAT("Clouds Hide Stars", "Clouds", 1.0f, 0.0f, 1.0f),
+
+
 };
 static_assert(sizeof(kSkyParams) / sizeof(kSkyParams[0]) == SKY_PARAM_COUNT, "SkyParam enum and kSkyParams are out of sync");
 
@@ -327,6 +349,32 @@ static float HideWindowVis(float t, float start, float end, float fade)
     return 1.0f - fminf(Smooth(0.0f, fade, pos), Smooth(0.0f, fade, len - pos));
 }
 
+static float s_timePreview = 0.0f;      // editor preview only: added to the time of day, never written into the scene
+
+static float Sky_EffTime(const GhostModEntity& e)
+{
+    float t = fmodf(GhostSky_GetTime(e) + s_timePreview, 24.0f);
+    return t < 0.0f ? t + 24.0f : t;
+}
+
+static int Sky_Mode(const GhostModEntity& e, int p)
+{
+    const int o = GhostMods_ParamOffset(GHOST_MOD_SKY, p);
+    if (o < 0 || (size_t)o >= e.values.size()) return 1;
+    const int v = (int)floorf(e.values[(size_t)o] + 0.5f);
+    return v < 0 ? 0 : (v > 2 ? 2 : v);
+}
+int GhostSky_TimeMode(const GhostModEntity& e) { return Sky_Mode(e, SKY_TIME_ANIM); }
+int GhostSky_CloudMode(const GhostModEntity& e) { return Sky_Mode(e, SKY_CLOUD_ANIM); }
+
+void GhostSky_AdvancePreview(const GhostModEntity& e, float dt)
+{
+    const int o = GhostMods_ParamOffset(GHOST_MOD_SKY, SKY_SPEED);
+    if (o < 0 || (size_t)o >= e.values.size()) return;
+    s_timePreview = fmodf(s_timePreview + e.values[(size_t)o] * dt, 24.0f);
+}
+void GhostSky_ResetPreview() { s_timePreview = 0.0f; }
+
 
 float GhostSky_GetTime(const GhostModEntity& e)
 {
@@ -375,15 +423,16 @@ float GhostSky_AmbientIntensity(const GhostModEntity& e, float base)
     auto V = [&](int p) { return e.values[(size_t)GhostMods_ParamOffset(GHOST_MOD_SKY, p)]; };
     if (V(SKY_AMB_AUTO) > 0.5f)                          // per-hour table, linear between hours, 24 wraps to 0
     {
-        float th = fmodf(GhostSky_GetTime(e), 24.0f);
-        if (th < 0.0f) th += 24.0f;
+        float th = Sky_EffTime(e);     // AmbientIntensity, auto-hours branch
+    
+       
         const int h0 = (int)floorf(th) % 24, h1 = (h0 + 1) % 24;
         return Mix(V(SKY_AMB_HOUR0 + h0), V(SKY_AMB_HOUR0 + h1), th - floorf(th));
     }
     if (V(SKY_AMB_ENABLE) < 0.5f) return base;
 
-    float t = fmodf(GhostSky_GetTime(e), 24.0f);
-    if (t < 0.0f) t += 24.0f;
+    float t = Sky_EffTime(e);     // AmbientIntensity (night window), CelestialLight, Build
+ 
 
     const float start = V(SKY_AMB_START), end = V(SKY_AMB_END);
     float len = fmodf(end - start + 24.0f, 24.0f);          // length of the night window, wraps past midnight
@@ -407,8 +456,9 @@ bool GhostSky_CelestialLight(const GhostModEntity& e, bool moon, GhostVec3& trav
     auto V = [&](int p) { return e.values[(size_t)GhostMods_ParamOffset(GHOST_MOD_SKY, p)]; };
     if (V(SKY_ENABLED) < 0.5f) return false;
 
-    float t = fmodf(GhostSky_GetTime(e), 24.0f);               // the same maths as GhostSky_Build
-    if (t < 0.0f) t += 24.0f;
+
+    float t = Sky_EffTime(e);     // AmbientIntensity (night window), CelestialLight, Build
+  
     const float ang = (t - 6.0f) / 24.0f * 2.0f * GHOST_PI;
     const float yaw = V(SKY_SUN_YAW) * (GHOST_PI / 180.0f);
     const GhostVec3 H = { sinf(yaw), 0.0f, cosf(yaw) };
@@ -432,7 +482,7 @@ bool GhostSky_CelestialLight(const GhostModEntity& e, bool moon, GhostVec3& trav
 }
 
 int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>& textures,
-    float dayScroll, float nightScroll, float cloudU, float cloudV, float timeSec, GhostSkyDraw out[9])
+    float dayScroll, float nightScroll, float cloudU, float cloudV, float timeSec, GhostSkyDraw out[12])
 {
     if (e.values.size() < (size_t)GhostMods_ValueCount(GHOST_MOD_SKY)) return 0;
     auto V = [&](int p) { return e.values[(size_t)GhostMods_ParamOffset(GHOST_MOD_SKY, p)]; };
@@ -441,9 +491,9 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
 
     const float d2r = GHOST_PI / 180.0f;
 
-    // ---- sun / moon from the time of day ----
-    float t = fmodf(GhostSky_GetTime(e), 24.0f);
-    if (t < 0.0f) t += 24.0f;
+
+    float t = Sky_EffTime(e);     // AmbientIntensity (night window), CelestialLight, Build
+
     const float ang = (t - 6.0f) / 24.0f * 2.0f * GHOST_PI;       // 6h rises, 12h overhead, 18h sets
     const float yaw = V(SKY_SUN_YAW) * d2r;
     const GhostVec3 H = { sinf(yaw), 0.0f, cosf(yaw) };            // the direction the sun rises in
@@ -560,10 +610,10 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
             return &d;
         };
 
-    auto glare = [&](int kind, int strP, int sizeP, int overP, int lookP, int colP, const GhostVec3& dir, float weight)
+    auto glare = [&](int kind, int strP, int sizeP, int overP, int lookP, int colP, int opP, const GhostVec3& dir, float weight)
         {
             const float str = V(strP) * weight;
-            if (str <= 0.002f || n >= 9) return;
+            if (str <= 0.002f || n >= 12) return;
             GhostSkyDraw& d = out[n];
             memcpy(d.sky, common, sizeof common);
             float* L = d.sky;
@@ -572,6 +622,7 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
             L[10 * 4 + 0] = V(sizeP) * d2r;               // glare radius
             L[10 * 4 + 1] = V(overP);                     // overexposure
             L[10 * 4 + 2] = V(lookP);                     // look boost
+            L[10 * 4 + 3] = V(opP);                       // opacity: fades the finished flare, its size / shape stay put
             L[12 * 4 + 0] = (float)kind;                  // 6 sun glare, 7 moon glare
             L[13 * 4 + 0] = dir.x; L[13 * 4 + 1] = dir.y; L[13 * 4 + 2] = dir.z; L[13 * 4 + 3] = 0.0f;
             d.textureId = 0;
@@ -586,6 +637,48 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
 
     layer(SKY_NIGHT_TEX, SKY_NIGHT_LAYOUT, SKY_NIGHT_OPACITY, SKY_NIGHT_BRIGHT, SKY_NIGHT_TINT, SKY_NIGHT_YAW, nightScroll,
         SKY_NIGHT_BLACK, SKY_NIGHT_CUTOFF, SKY_NIGHT_SOFT, SKY_NIGHT_FLIP, nightW, one);
+
+    const int   starCloudTex = (int)floorf(V(SKY_CLOUD_TEX) + 0.5f);
+    const bool  starCloudOk = starCloudTex > 0 && starCloudTex < (int)textures.size();
+    const float starCloudOp = V(SKY_CLOUD_OPACITY) * (V(SKY_CLOUD_NIGHT_BLEND) > 0.5f ? 1.0f : dayAmt);
+    const float starHide = starCloudOk ? V(SKY_CLOUD_HIDE_STARS) * Sat(starCloudOp) : 0.0f;   // no visible clouds, nothing to hide behind
+
+    // ---- procedural stars: fade with the night, and turn with the night texture layer ----
+    if (V(SKY_STAR_ON) > 0.5f)
+    {
+        const float sop = V(SKY_STAR_OPACITY) * nightW;
+        if (sop > 0.002f && n < 12)
+        {
+            GhostSkyDraw& d = out[n];
+            memcpy(d.sky, common, sizeof common);
+            float* L = d.sky;
+            float stint[3];
+            C(SKY_STAR_COLOR, stint);
+            L[9 * 4 + 0] = stint[0] * bright; L[9 * 4 + 1] = stint[1] * bright; L[9 * 4 + 2] = stint[2] * bright;
+            L[9 * 4 + 3] = sop > 1.0f ? 1.0f : sop;
+            L[10 * 4 + 0] = V(SKY_STAR_BRIGHT);
+            L[10 * 4 + 1] = V(SKY_STAR_DENSITY);
+            L[10 * 4 + 2] = V(SKY_STAR_SIZE);
+            L[10 * 4 + 3] = V(SKY_STAR_CLUSTER);
+            L[11 * 4 + 0] = V(SKY_STAR_CLUSTER_SCALE);
+            L[11 * 4 + 1] = V(SKY_STAR_SPARKLE);
+            L[11 * 4 + 2] = V(SKY_STAR_GLARE);
+            L[11 * 4 + 3] = V(SKY_STAR_RAYS);
+            L[12 * 4 + 0] = 8.0f;                                        // kind 8 = stars
+            L[13 * 4 + 0] = V(SKY_STAR_SPARKLE_SPEED);
+            L[13 * 4 + 1] = timeSec;
+            L[13 * 4 + 2] = (V(SKY_NIGHT_YAW) + nightScroll) * d2r;
+            L[14 * 4 + 0] = floorf(V(SKY_CLOUD_DENSITY_SRC) + 0.5f);   // the cloud layer's own numbers, so both agree
+            L[14 * 4 + 1] = cloudU;
+            L[14 * 4 + 2] = cloudV;
+            L[14 * 4 + 3] = V(SKY_CLOUD_COVERAGE);
+            L[15 * 4 + 0] = V(SKY_CLOUD_TILING);
+            L[15 * 4 + 1] = V(SKY_CLOUD_HORIZON);
+            L[15 * 4 + 2] = starHide;
+            d.textureId = starHide > 0.002f ? starCloudTex : 0;
+            n++;
+        }
+    }
 
     const float sunW = Smooth(-0.2f, 0.05f, elev) * sunVis;
     const float moonW = Smooth(0.2f, -0.05f, elev) * moonVis;
@@ -636,6 +729,16 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
         L[14 * 4 + 2] = soft;
         L[14 * 4 + 3] = (float)texId(SKY_MOON_CUT_TEX);
     }
+    const bool glareBehind = V(SKY_GLARE_BEHIND_CLOUDS) > 0.5f;
+    auto glares = [&](float k)
+        {
+            glare(6, SKY_SUN_GLARE, SKY_SUN_GLARE_SIZE, SKY_SUN_GLARE_OVEREXP, SKY_SUN_GLARE_LOOK, SKY_SUN_GLARE_COLOR,
+                SKY_SUN_GLARE_OPACITY, sunDir, sunW * k);
+            glare(7, SKY_MOON_GLARE, SKY_MOON_GLARE_SIZE, SKY_MOON_GLARE_OVEREXP, SKY_MOON_GLARE_LOOK, SKY_MOON_GLARE_COLOR,
+                SKY_MOON_GLARE_OPACITY, moonDir, moonW * (1.0f - 0.8f * cover) * k);
+        };
+    if (glareBehind) glares(1.0f);
+
 
     layer(SKY_DAY_TEX, SKY_DAY_LAYOUT, SKY_DAY_OPACITY, SKY_DAY_BRIGHT, SKY_DAY_TINT, SKY_DAY_YAW, dayScroll,
         SKY_DAY_BLACK, SKY_DAY_CUTOFF, SKY_DAY_SOFT, SKY_DAY_FLIP, dayAmt, cloudTint);
@@ -673,9 +776,7 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
             n++;
         }
     }
-
-    // ---- glares last, over everything (like bloom). An eclipsed moon glares less ----
-    glare(6, SKY_SUN_GLARE, SKY_SUN_GLARE_SIZE, SKY_SUN_GLARE_OVEREXP, SKY_SUN_GLARE_LOOK, SKY_SUN_GLARE_COLOR, sunDir, sunW);
-    glare(7, SKY_MOON_GLARE, SKY_MOON_GLARE_SIZE, SKY_MOON_GLARE_OVEREXP, SKY_MOON_GLARE_LOOK, SKY_MOON_GLARE_COLOR, moonDir, moonW * (1.0f - 0.8f * cover));
+    if (glareBehind) glares(V(SKY_GLARE_BLEED));   // weaker copy over the clouds: the core shines through
+    else glares(1.0f);                             // old look: glare over everything
     return n;
 }

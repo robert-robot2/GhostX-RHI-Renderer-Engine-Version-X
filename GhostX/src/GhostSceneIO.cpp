@@ -431,6 +431,7 @@ bool GhostScene_Save(const GhostScene& s, const std::string& root, const std::st
             jo["link"] = o.link;
             jo["move"] = json{ { "offset", V3(o.pathOffset) },{ "speed", o.moveSpeed },{ "pause", o.movePause },{ "mode", o.pathMode },{ "enemyMode", o.enemyPathMode },{ "timeOffset", o.timeOffset } };
             jo["flying"] = o.flying;
+            jo["drawDist"] = o.drawDistance;
             jo["enemyDeathEffect"] = o.enemyDeathEffect;
             jo["breakEffect"] = o.breakEffect;
             jo["contents"] = o.contents;
@@ -981,6 +982,8 @@ bool GhostScene_Load(GhostScene& s, const std::string& root, const std::string& 
                     o.enemyDeathEffect = Clampi(jo.value("enemyDeathEffect", 0), 0, 3);
                 }
                 o.breakEffect = Clampi(jo.value("breakEffect", 0), 0, 2);
+                o.drawDistance = jo.value("drawDist", 0.0f);
+                o.drawDistance = (o.drawDistance != o.drawDistance || o.drawDistance < 0.0f) ? 0.0f : (o.drawDistance > 100000.0f ? 100000.0f : o.drawDistance);
                 o.contents = Clampi(jo.value("contents", 0), 0, 3);
                 o.portalTrigger = Clampi(jo.value("portalTrigger", 1), 0, 2);
                 if (jo.contains("item") && jo["item"].is_object())
@@ -1414,7 +1417,7 @@ unsigned int GhostScene_Hash(const GhostScene& s)
         I((int)o.tileMap.hStamp); I((int)o.tileMap.sStamp);
 
         I(o.locked ? 1 : 0); S(o.link); V(o.pathOffset); F(o.moveSpeed); F(o.movePause);
-        F(o.timeOffset);
+        F(o.timeOffset); F(o.drawDistance);
         I(o.pathMode); I(o.enemyPathMode); I(o.flying ? 1 : 0); I(o.enemyDeathEffect); I(o.breakEffect); I(o.contents); I(o.portalTrigger);
         I(o.powerType); I(o.itemMoves); I(o.coinCount);
         mix(&o.playerP, sizeof o.playerP); mix(&o.enemyP, sizeof o.enemyP); mix(&o.bossP, sizeof o.bossP); mix(&o.pathP, sizeof o.pathP);

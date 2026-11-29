@@ -72,20 +72,39 @@ void GhostEngine_Tick()
         else if (!g_pendingScene.empty()) PerformSceneSwitch();
     }
 
-    if (g_playState == GhostPlayState::Playing)       // time of day, layer drift, cloud drift and light spin animate only while playing
+    // ---- Sky Sphere animation. Time and Clouds each: 0 paused, 1 play mode only, 2 editor + play mode ----
     {
+        const bool skyPlaying = g_playState == GhostPlayState::Playing;
+        const bool skyEditing = g_playState == GhostPlayState::Editing;
+        bool previewTime = false;
         for (GhostModEntity& m : g_scene.mods)
             if (m.typeId == GHOST_MOD_SKY)
             {
+                const int tMode = GhostSky_TimeMode(m), cMode = GhostSky_CloudMode(m);
+                const bool runTime = (tMode == 2 && (skyPlaying || skyEditing)) || (tMode == 1 && skyPlaying);
+                const bool runCloud = (cMode == 2 && (skyPlaying || skyEditing)) || (cMode == 1 && skyPlaying);
                 float ds, ns, cu, cv;
                 GhostSky_Speeds(m, ds, ns);
                 GhostSky_CloudSpeeds(m, cu, cv);
-                GhostSky_AdvanceTime(m, dt);
-                g_skyScroll[0] = fmodf(g_skyScroll[0] + ds * dt, 360.0f);
-                g_skyScroll[1] = fmodf(g_skyScroll[1] + ns * dt, 360.0f);
-                g_cloudScroll[0] = fmodf(g_cloudScroll[0] + cu * dt, 64.0f);   // 64 keeps the wave phase seamless too
-                g_cloudScroll[1] = fmodf(g_cloudScroll[1] + cv * dt, 64.0f);
+                if (runTime)
+                {
+                    if (skyPlaying) GhostSky_AdvanceTime(m, dt);                    // real value; Stop restores the backup
+                    else { GhostSky_AdvancePreview(m, dt); previewTime = true; }    // editor: runtime offset, scene stays clean
+                    g_skyScroll[0] = fmodf(g_skyScroll[0] + ds * dt, 360.0f);
+                    g_skyScroll[1] = fmodf(g_skyScroll[1] + ns * dt, 360.0f);
+                }
+                if (runCloud)
+                {
+                    g_cloudScroll[0] = fmodf(g_cloudScroll[0] + cu * dt, 64.0f);   // 64 keeps the wave phase seamless too
+                    g_cloudScroll[1] = fmodf(g_cloudScroll[1] + cv * dt, 64.0f);
+                }
+                break;
             }
+        if (!previewTime) GhostSky_ResetPreview();     // paused, playing, or no sky: the editor shows the authored time again
+    }
+
+    if (g_playState == GhostPlayState::Playing)       // light spin still animates only while playing
+    {
         for (GhostLight& l : g_scene.lights)          // Stop restores the backup, so the spin never touches your saved angles
         {
             if (l.spinYaw != 0.0f)   l.yawDeg = fmodf(l.yawDeg + l.spinYaw * dt, 360.0f);
@@ -217,7 +236,7 @@ void GhostEngine_Tick()
     g_frameNo++;
     UpdateCelestialLights();
     UpdateProbes(dt);
-
+    UpdateDynamicRes(dt);
     // ---- Render: camera windows first, the main view last (it carries the vsync) ----
     for (int vp = 1; vp < GHOST_MAX_SURFACES; vp++)
         if (g_vp[vp].alive) RenderViewport(vp);
@@ -4159,7 +4178,9 @@ void GhostEngine_GetWorldSettings(GhostWorldInfo* out)
 {
     if (!out) return;
     const GhostWorldCfg& c = g_world;
-    *out = { c.streaming, c.lod, c.cull, c.showCells, c.maxLoads, c.loadDist, c.unloadPad, c.msBudget, c.lodDist1, c.lodDist2, c.farPlane, c.nearPlane };
+    *out = { c.streaming, c.lod, c.cull, c.showCells, c.maxLoads, c.loadDist, c.unloadPad, c.msBudget, c.lodDist1, c.lodDist2, c.farPlane, c.nearPlane,
+             c.fovOverride, c.cullMarginDeg, c.landCullMode, c.landCullPad, c.landCullSafe, c.landDrawDist, c.lodBias, c.lodForce,
+             c.objDrawDist, c.objFadeLen, c.occlusion, c.occMinDist, c.occMargin, c.dynRes, c.dynTargetFps, c.dynMin, c.dynMax, c.fxInEditor };
 }
 
 void GhostEngine_SetWorldSettings(const GhostWorldInfo* in)
@@ -4169,6 +4190,13 @@ void GhostEngine_SetWorldSettings(const GhostWorldInfo* in)
     c.streaming = in->streaming; c.lod = in->lod; c.cull = in->cull; c.showCells = in->showCells; c.maxLoads = in->maxLoads;
     c.loadDist = in->loadDist; c.unloadPad = in->unloadPad; c.msBudget = in->msBudget;
     c.lodDist1 = in->lodDist1; c.lodDist2 = in->lodDist2; c.farPlane = in->farPlane; c.nearPlane = in->nearPlane;
+    c.fovOverride = in->fovOverride; c.cullMarginDeg = in->cullMarginDeg;
+    c.landCullMode = in->landCullMode; c.landCullPad = in->landCullPad; c.landCullSafe = in->landCullSafe; c.landDrawDist = in->landDrawDist;
+    c.lodBias = in->lodBias; c.lodForce = in->lodForce;
+    c.objDrawDist = in->objDrawDist; c.objFadeLen = in->objFadeLen;
+    c.occlusion = in->occlusion; c.occMinDist = in->occMinDist; c.occMargin = in->occMargin;
+    c.dynRes = in->dynRes; c.dynTargetFps = in->dynTargetFps; c.dynMin = in->dynMin; c.dynMax = in->dynMax;
+    c.fxInEditor = in->fxInEditor;
     GhostWorld_Sanitize(c);
     g_world = c;
     GhostWorld_Save(c);
@@ -4178,11 +4206,24 @@ void GhostEngine_GetWorldStats(GhostWorldStatsInfo* out)
 {
     if (!out) return;
     const GhostWorldStats& s = g_wstats;
-    *out = { s.cells, s.resident, (int)GHOST_MAX_TILEMAPS, s.starved, s.loadsLast, s.cellsDrawn, s.bandsDrawn, s.bandsCulled, s.trisDrawn, s.objectsCulled, s.lastLoadMs };
+    *out = { s.cells, s.resident, (int)GHOST_MAX_TILEMAPS, s.starved, s.loadsLast, s.cellsDrawn, s.bandsDrawn, s.bandsCulled, s.trisDrawn, s.objectsCulled, s.lastLoadMs,
+             s.objectsOccluded, s.objectsDistCulled, s.renderScale };
 }
 
+int GhostEngine_GetObjectDrawDistance(int id, float* dist)
+{
+    GhostObject* o = FindObject(id);
+    if (!o || !dist) return 0;
+    *dist = o->drawDistance;
+    return 1;
+}
 
-
+void GhostEngine_SetObjectDrawDistance(int id, float d)
+{
+    GhostObject* o = FindObject(id);
+    if (!o) return;
+    o->drawDistance = (d != d || d < 0.0f) ? 0.0f : (d > 100000.0f ? 100000.0f : d);
+}
 // ============================================================
 //  Foliage glue: raycasts, GPU chunks, painting, drawing, shadows
 // ============================================================

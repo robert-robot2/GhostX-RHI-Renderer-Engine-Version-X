@@ -1270,6 +1270,13 @@ namespace GhostShell
             set => GhostShadowUI.SetReceive(_id, value);
         }
 
+        [Category("Rendering"), DisplayName("Draw Distance (m, 0 = scene default)")]
+        public float DrawDistance
+        {
+            get { GhostEngine.GhostEngine_GetObjectDrawDistance(_id, out float d); return d; }
+            set => GhostEngine.GhostEngine_SetObjectDrawDistance(_id, value);
+        }
+
         // ---- Mesh (read-only) ----
         private int MeshId() => Get().meshId;
 
@@ -1668,6 +1675,17 @@ namespace GhostShell
     }
     internal sealed class MusicChoiceConverter : SoundChoiceConverter { protected override int Kind => 1; }
     internal sealed class AmbienceChoiceConverter : SoundChoiceConverter { protected override int Kind => 2; }
+
+    internal sealed class LandCullConverter : FixedListConverter
+    {
+        public static readonly string[] Names = { "Off (draw everything in range)", "Whole cells only (safest)", "Cells + row bands (fastest)" };
+        protected override string[] Items => Names;
+    }
+    internal sealed class LodForceConverter : FixedListConverter
+    {
+        public static readonly string[] Names = { "Auto (by distance)", "Always LOD 0 (full)", "Always LOD 1 (half)", "Always LOD 2 (quarter)" };
+        protected override string[] Items => Names;
+    }
 
     internal class AmbientProxy
     {
@@ -2087,14 +2105,69 @@ namespace GhostShell
         [Category("World / Landscape"), DisplayName("Show Cell Boxes (debug)")]
         public bool ShowCells { get => GetWorld().showCells != 0; set { var w = GetWorld(); w.showCells = value ? 1 : 0; SetWorld(w); } }
 
+        // ---- Game FX (Phase 2) ----
+        [Category("Game FX: Camera"), DisplayName("Main View FOV Override (deg, 0 = camera's own)")]
+        public float FovOverride { get => GetWorld().fovOverride; set { var w = GetWorld(); w.fovOverride = value; SetWorld(w); } }
+        [Category("Game FX: Camera"), DisplayName("Frustum Cull Margin (deg, widens culling at screen edges)")]
+        public float CullMargin { get => GetWorld().cullMarginDeg; set { var w = GetWorld(); w.cullMarginDeg = value; SetWorld(w); } }
+
+        [Category("Game FX: Distance"), DisplayName("Object Draw Distance (m, 0 = off, per-object override in Details)")]
+        public float ObjDrawDist { get => GetWorld().objDrawDist; set { var w = GetWorld(); w.objDrawDist = value; SetWorld(w); } }
+        [Category("Game FX: Distance"), DisplayName("Object Fade Length (m, dissolve before the draw distance)")]
+        public float ObjFadeLen { get => GetWorld().objFadeLen; set { var w = GetWorld(); w.objFadeLen = value; SetWorld(w); } }
+        [Category("Game FX: Distance"), DisplayName("Landscape Draw Distance (m, 0 = View Distance)")]
+        public float LandDrawDist { get => GetWorld().landDrawDist; set { var w = GetWorld(); w.landDrawDist = value; SetWorld(w); } }
+        [Category("Game FX: Distance"), DisplayName("Preview FX In Editor (fade, occlusion, dynamic resolution)")]
+        public bool FxInEditor { get => GetWorld().fxInEditor != 0; set { var w = GetWorld(); w.fxInEditor = value ? 1 : 0; SetWorld(w); } }
+
+        [Category("Game FX: Landscape Culling"), DisplayName("Landscape Cull Mode")]
+        [TypeConverter(typeof(LandCullConverter))]
+        public string LandCullMode
+        {
+            get => LandCullConverter.Names[Math.Clamp(GetWorld().landCullMode, 0, 2)];
+            set { int i = Array.IndexOf(LandCullConverter.Names, value); if (i >= 0) { var w = GetWorld(); w.landCullMode = i; SetWorld(w); } }
+        }
+        [Category("Game FX: Landscape Culling"), DisplayName("Cull Padding (m, raise if terrain pops at the edges)")]
+        public float LandCullPad { get => GetWorld().landCullPad; set { var w = GetWorld(); w.landCullPad = value; SetWorld(w); } }
+        [Category("Game FX: Landscape Culling"), DisplayName("Safe Radius (m, terrain this close is never culled)")]
+        public float LandCullSafe { get => GetWorld().landCullSafe; set { var w = GetWorld(); w.landCullSafe = value; SetWorld(w); } }
+
+        [Category("Game FX: Occlusion (experimental)"), DisplayName("Landscape Occlusion Culling (objects behind terrain)")]
+        public bool OcclusionCulling { get => GetWorld().occlusion != 0; set { var w = GetWorld(); w.occlusion = value ? 1 : 0; SetWorld(w); } }
+        [Category("Game FX: Occlusion (experimental)"), DisplayName("Min Distance (m, closer objects are never tested)")]
+        public float OccMinDist { get => GetWorld().occMinDist; set { var w = GetWorld(); w.occMinDist = value; SetWorld(w); } }
+        [Category("Game FX: Occlusion (experimental)"), DisplayName("Terrain Margin (m, hill must rise this far above the line of sight)")]
+        public float OccMargin { get => GetWorld().occMargin; set { var w = GetWorld(); w.occMargin = value; SetWorld(w); } }
+
+        [Category("Game FX: LOD"), DisplayName("LOD Bias (x, multiplies the LOD distances)")]
+        public float LodBias { get => GetWorld().lodBias; set { var w = GetWorld(); w.lodBias = value; SetWorld(w); } }
+        [Category("Game FX: LOD"), DisplayName("Force Terrain LOD (debug)")]
+        [TypeConverter(typeof(LodForceConverter))]
+        public string LodForce
+        {
+            get => LodForceConverter.Names[Math.Clamp(GetWorld().lodForce + 1, 0, 3)];
+            set { int i = Array.IndexOf(LodForceConverter.Names, value); if (i >= 0) { var w = GetWorld(); w.lodForce = i - 1; SetWorld(w); } }
+        }
+
+        [Category("Game FX: Dynamic Resolution"), DisplayName("Dynamic Resolution Enabled")]
+        public bool DynRes { get => GetWorld().dynRes != 0; set { var w = GetWorld(); w.dynRes = value ? 1 : 0; SetWorld(w); } }
+        [Category("Game FX: Dynamic Resolution"), DisplayName("Target FPS (20-240)")]
+        public float DynTargetFps { get => GetWorld().dynTargetFps; set { var w = GetWorld(); w.dynTargetFps = value; SetWorld(w); } }
+        [Category("Game FX: Dynamic Resolution"), DisplayName("Min Render Scale (0.25-1)")]
+        public float DynMin { get => GetWorld().dynMin; set { var w = GetWorld(); w.dynMin = value; SetWorld(w); } }
+        [Category("Game FX: Dynamic Resolution"), DisplayName("Max Render Scale (0.25-1)")]
+        public float DynMax { get => GetWorld().dynMax; set { var w = GetWorld(); w.dynMax = value; SetWorld(w); } }
+
+
         [Category("World / Landscape"), DisplayName("Status"), ReadOnly(true)]
         public string LandscapeStatus
         {
             get
             {
                 GhostEngine.GhostEngine_GetWorldStats(out var s);
-                if (s.cells == 0) return "No Tile Maps in this scene";
-                string r = $"{s.cells} cells, {s.resident}/{s.slotsTotal} resident, {s.cellsDrawn} drawn, {s.trisDrawn / 1000}k tris, {s.objectsCulled} objects culled";
+                string r = s.cells == 0 ? "No Tile Maps in this scene"
+                    : $"{s.cells} cells, {s.resident}/{s.slotsTotal} resident, {s.cellsDrawn} drawn, {s.trisDrawn / 1000}k tris";
+                r += $"   |   objects: {s.objectsCulled} frustum, {s.objectsDistCulled} distance, {s.objectsOccluded} occluded   |   render scale {s.renderScale * 100f:0}%";
                 if (s.starved > 0) r += "   |   SLOTS FULL: lower View Distance or Load Distance";
                 return r;
             }

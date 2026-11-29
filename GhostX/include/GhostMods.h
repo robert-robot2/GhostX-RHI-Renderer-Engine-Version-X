@@ -44,6 +44,11 @@ enum SkyParam
     SKY_SCATTER, SKY_SCATTER_DENSITY, SKY_REFRACT,
     SKY_CAUSTIC, SKY_CAUSTIC_SCALE, SKY_CAUSTIC_SPEED,
     SKY_SSS, SKY_SSS_COLOR,
+    SKY_SUN_GLARE_OPACITY, SKY_MOON_GLARE_OPACITY, SKY_GLARE_BEHIND_CLOUDS,
+    SKY_TIME_ANIM, SKY_CLOUD_ANIM,
+    SKY_STAR_ON, SKY_STAR_OPACITY, SKY_STAR_BRIGHT, SKY_STAR_DENSITY, SKY_STAR_SIZE,
+    SKY_STAR_CLUSTER, SKY_STAR_CLUSTER_SCALE, SKY_STAR_COLOR,
+    SKY_STAR_SPARKLE, SKY_STAR_SPARKLE_SPEED, SKY_STAR_GLARE, SKY_STAR_RAYS, SKY_GLARE_BLEED, SKY_CLOUD_HIDE_STARS,
     SKY_PARAM_COUNT
 };
 
@@ -71,9 +76,10 @@ GhostModEntity* GhostScene_AddMod(GhostScene& s, int typeId);
 struct GhostSkyDraw { float sky[64]; int textureId; };
 
 
-// Up to 9 draws: gradient, stars, sun, sun body, moon, day layer, clouds, sun glare, moon glare
+
+// Up to 10 draws: gradient, night layer, stars, sun, sun body, moon, glares, day layer, clouds
 int   GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>& textures,
-    float dayScrollDeg, float nightScrollDeg, float cloudU, float cloudV, float timeSec, GhostSkyDraw out[9]);
+    float dayScrollDeg, float nightScrollDeg, float cloudU, float cloudV, float timeSec, GhostSkyDraw out[12]);
 
 void  GhostSky_CloudSpeeds(const GhostModEntity& e, float& uPerSec, float& vPerSec);
 
@@ -86,3 +92,7 @@ float GhostSky_AmbientIntensity(const GhostModEntity& e, float baseIntensity);
 // Lights that follow the sky: travelDir = the direction the light travels (what a Directional Light's yaw / pitch describe),
 // weight = 0..1 (fades with the time of day, honours the Hide Sun / Moon windows). Returns false when there is no usable sky.
 bool GhostSky_CelestialLight(const GhostModEntity& e, bool moon, GhostVec3& travelDir, float& weight);
+int   GhostSky_TimeMode(const GhostModEntity& e);      // 0 paused, 1 play mode only, 2 editor + play mode
+int   GhostSky_CloudMode(const GhostModEntity& e);
+void  GhostSky_AdvancePreview(const GhostModEntity& e, float dtSeconds);   // editor preview offset (scene data untouched)
+void  GhostSky_ResetPreview();

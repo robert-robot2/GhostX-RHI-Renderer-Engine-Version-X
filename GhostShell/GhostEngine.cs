@@ -329,12 +329,24 @@ namespace GhostShell
     {
         public int streaming, lod, cull, showCells, maxLoads;
         public float loadDist, unloadPad, msBudget, lodDist1, lodDist2, farPlane, nearPlane;
+        public float fovOverride, cullMarginDeg;
+        public int landCullMode;
+        public float landCullPad, landCullSafe, landDrawDist, lodBias;
+        public int lodForce;
+        public float objDrawDist, objFadeLen;
+        public int occlusion;
+        public float occMinDist, occMargin;
+        public int dynRes;
+        public float dynTargetFps, dynMin, dynMax;
+        public int fxInEditor;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct GhostWorldStatsInfo
     {
         public int cells, resident, slotsTotal, starved, loadsLast, cellsDrawn, bandsDrawn, bandsCulled, trisDrawn, objectsCulled;
         public float lastLoadMs;
+        public int objectsOccluded, objectsDistCulled;
+        public float renderScale;
     }
     internal static class GhostEngine
     {
@@ -844,6 +856,9 @@ namespace GhostShell
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetSceneBitsPerPixel();
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetHdrDisplay();
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_SetPaperWhite(float nits);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetObjectDrawDistance(int id, out float dist);
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_SetObjectDrawDistance(int id, float dist);
 
 
     }

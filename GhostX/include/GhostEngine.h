@@ -241,11 +241,23 @@ struct GhostWorldInfo
 {
     int   streaming, lod, cull, showCells, maxLoads;
     float loadDist, unloadPad, msBudget, lodDist1, lodDist2, farPlane, nearPlane;
+    float fovOverride, cullMarginDeg;                 // Phase 2 (keep this order, the C# struct mirrors it)
+    int   landCullMode;
+    float landCullPad, landCullSafe, landDrawDist, lodBias;
+    int   lodForce;
+    float objDrawDist, objFadeLen;
+    int   occlusion;
+    float occMinDist, occMargin;
+    int   dynRes;
+    float dynTargetFps, dynMin, dynMax;
+    int   fxInEditor;
 };
 struct GhostWorldStatsInfo
 {
     int   cells, resident, slotsTotal, starved, loadsLast, cellsDrawn, bandsDrawn, bandsCulled, trisDrawn, objectsCulled;
     float lastLoadMs;
+    int   objectsOccluded, objectsDistCulled;
+    float renderScale;
 };
 
 struct GhostFoliageLayerInfo
@@ -636,5 +648,6 @@ extern "C"
     GHOST_API int   GhostEngine_GetSceneBitsPerPixel();     // 32 or 64
     GHOST_API int   GhostEngine_GetHdrDisplay();            // 1 = the monitor is in Windows HDR mode
     GHOST_API void  GhostEngine_SetPaperWhite(float nits);  // 80..1000, live
-
+    GHOST_API int  GhostEngine_GetObjectDrawDistance(int objectId, float* dist);   // 0 = scene default
+    GHOST_API void GhostEngine_SetObjectDrawDistance(int objectId, float dist);
 }

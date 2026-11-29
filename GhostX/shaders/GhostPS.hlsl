@@ -602,6 +602,14 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
     float3x3 tbn;
 
     const bool usePbr = pbrB.w > 0.5f;
+    // ---- Object distance fade: opacityP.z = fade end distance (0 = off), opacityP.w = fade length. Dithered dissolve. ----
+    if (opacityP.z > 0.0f)
+    {
+        const float3 eyeF = -(view[0].xyz * view[0].w + view[1].xyz * view[1].w + view[2].xyz * view[2].w);
+        const float keepF = saturate((opacityP.z - distance(eyeF, input.worldPos)) / max(opacityP.w, 0.001f));
+        const float ignF = frac(52.9829189f * frac(dot(input.pos.xy, float2(0.06711056f, 0.00583715f))));
+        if (keepF <= ignF) discard;
+    }
     float3 N = normalize(input.worldNormal);
     if (!isFront) N = -N;
     // Tile Map "Shade Flat": the face normal from screen-space derivatives (tileP[0].w is set by the engine)
@@ -1285,6 +1293,91 @@ float4 SkyPS(SkyPSInput input) : SV_TARGET
         return float4(saturate(col * sky[9].rgb), mask * sky[9].w * (1.0f - groundAmt));
     }
 
+    if (kind == 8)                       // procedural stars: hashed 3D grid on the sphere, twinkle, glare halo, light rays
+    {
+        const float brightK = sky[10].x;
+        const float N = max(sky[10].y, 8.0f);          // grid density: one cell is 1/N radians wide
+        const float sizeC = sky[10].z;                     // core radius, in cells
+        const float clustA = sky[10].w;
+        const float clustS = sky[11].x;
+        const float sparkA = sky[11].y;
+        const float glareA = sky[11].z;
+        const float rayA = sky[11].w;
+        const float tSpeed = sky[13].x;
+        const float tTime = sky[13].y;
+
+        float cloudVis = 1.0f;                                   // 1 = clear sky, 0 = a cloud sits in front of this pixel
+        if (sky[15].z > 0.002f)
+        {
+            const float  hC = d.y;
+            const float2 cuvS = d.xz / (max(hC, 0.0f) + 0.12f) * sky[15].x + sky[14].yz;   // same mapping as the cloud pass
+            const float4 ctS = gTexture.SampleGrad(sLinWrap, cuvS, ddx(cuvS), ddy(cuvS));
+            const float  cvS = (sky[14].x < 0.5f) ? ctS.a
+                : pow(saturate(dot(ctS.rgb, float3(0.2126f, 0.7152f, 0.0722f))), 1.0f / 2.2f);
+            const float  cutS = 1.0f - saturate(sky[14].w);
+            const float  cdS = smoothstep(cutS, cutS + 0.4f, cvS) * smoothstep(0.0f, max(sky[15].y, 1e-3f), hC);
+            cloudVis = 1.0f - saturate(cdS * sky[15].z);
+        }
+
+        const float rcs = cos(sky[13].z), rsn = sin(sky[13].z);
+        const float3 qs = float3(rcs * d.x - rsn * d.z, d.y, rsn * d.x + rcs * d.z);   // same turn as the night texture layer
+        const float3 c0 = floor(qs * N);
+        const float  R = 0.3f;                              // reach of halo / rays in cells (stays inside the 3x3x3 search)
+        const float  pxC = dd * N * 1.2f;                     // one pixel, in cells
+        float3 emit = float3(0.0f, 0.0f, 0.0f);
+
+        [loop] for (int k = -1; k <= 1; k++)
+            [loop] for (int j = -1; j <= 1; j++)
+            [loop] for (int i = -1; i <= 1; i++)
+        {
+            const float3 c = c0 + float3((float)i, (float)j, (float)k);
+            if (abs(length(c + 0.5f) - N) > 0.5f) continue;   // only cells on the sphere shell hold a star
+            const float hp = Hash31(c + 13.3f);
+            if (hp > 0.5f) continue;
+
+            const float3 sp = c + 0.3f + 0.4f * float3(Hash31(c + 1.7f), Hash31(c + 5.3f), Hash31(c + 9.1f));
+            const float3 sdir = normalize(sp);
+            if (clustA > 0.001f)                              // clusters: stars thin out between the blobs
+            {
+                const float cn = 0.65f * Noise3(sdir * clustS) + 0.35f * Noise3(sdir * clustS * 2.3f + 5.0f);
+                if (hp > 0.5f * lerp(1.0f, smoothstep(0.35f, 0.65f, cn), clustA)) continue;
+            }
+
+            const float3 dq = qs - sdir;
+            const float  dc = length(dq) * N;                 // distance to the star, in cells
+            const float  rCore = min(max(sizeC, pxC), 0.12f);
+            if (dc > max(R, rCore * 2.5f)) continue;
+
+            const float  mag = 0.15f + 0.85f * pow(Hash31(c + 21.7f), 5.0f);        // few bright stars, many dim ones
+            const float3 col = lerp(float3(0.65f, 0.78f, 1.0f), float3(1.0f, 0.82f, 0.62f), Hash31(c + 33.1f));
+
+            const float ph = Hash31(c + 41.3f) * 6.2831853f;
+            const float sf = 0.6f + 1.4f * Hash31(c + 47.9f);
+            const float w1 = 0.5f + 0.5f * sin(tTime * tSpeed * sf + ph);
+            const float w2 = 0.5f + 0.5f * sin(tTime * tSpeed * sf * 1.7f + ph * 2.3f + 1.3f);
+            const float flick = lerp(1.0f, 0.2f + 0.8f * w1, sparkA);                // brightness twinkle
+            const float flare = pow(w1 * w2, 2.0f);                                  // short bursts where halo and rays swell
+
+            const float core = exp(-(dc * dc) / (rCore * rCore)) * min(1.0f, (sizeC * sizeC) / (rCore * rCore));
+            const float rG = min(max(rCore * 3.0f, 0.04f), 0.15f);
+            const float glow = exp(-(dc * dc) / (rG * rG) * 2.0f) * (1.0f - smoothstep(0.5f * R, R, dc));
+
+            const float3 off = float3(rcs * dq.x + rsn * dq.z, dq.y, -rsn * dq.x + rcs * dq.z);   // back to world: rays follow the screen axes
+            const float  ox = dot(off, view[0].xyz) * N, oy = dot(off, view[1].xyz) * N;
+            const float  thin = max(rCore * 0.45f, pxC * 0.6f);
+            const float  rays = 0.5f * (exp(-abs(oy) / thin) * (1.0f - smoothstep(0.0f, R, abs(ox)))
+                + exp(-abs(ox) / thin) * (1.0f - smoothstep(0.0f, R, abs(oy))));
+
+            emit += col * (mag * brightK * flick) *
+                (core + glow * glareA * (0.35f + flare) + rays * rayA * (0.25f + flare));
+        }
+
+        emit *= sky[9].rgb * sky[9].w * cloudVis;                // star colour * brightness * night fade * cloud cover
+        const float m = max(emit.r, max(emit.g, emit.b));
+        const float a = saturate(m);                          // reads as additive: emit + background * (1 - a). HDR above 1 is kept
+        return float4(emit / max(a, 1e-4f), a * (1.0f - groundAmt));
+    }
+
     if (kind == 6 || kind == 7)          // glare: overexposed core with a hard cutoff, stronger when the camera looks at it
     {
         float3 sd = normalize(sky[13].xyz);
@@ -1295,7 +1388,7 @@ float4 SkyPS(SkyPSInput input) : SV_TARGET
         float  I = sky[9].w * gain * (exp(-x * x * 6.0f) + 0.25f / (1.0f + 14.0f * x * x));
         float  v = I * sky[10].y;                                  // overexposure: above 1 it clips to solid white
         float3 c = lerp(sky[9].rgb, float3(1, 1, 1), saturate((v - 0.5f) * 1.5f));
-        return float4(c, saturate(v) * (1.0f - groundAmt));
+        return float4(c, saturate(v) * sky[10].w * (1.0f - groundAmt));   // sky[10].w = Glare Opacity
     }
 
 

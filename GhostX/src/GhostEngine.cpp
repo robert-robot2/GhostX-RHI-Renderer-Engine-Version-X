@@ -2782,7 +2782,9 @@ static void FillMaterialCB(GhostObjectCB& cb, const GhostMaterial& m)
 struct TransDraw { int meshId; unsigned int slot, tex, first, count; float dist2; };
 static std::vector<TransDraw> g_translucent;
 
-
+// Reflection Capture draws the scene from the probe: distance fade and occlusion must not apply there
+static bool g_inProbeCapture = false;
+struct ProbeCaptureGuard { ProbeCaptureGuard() { g_inProbeCapture = true; } ~ProbeCaptureGuard() { g_inProbeCapture = false; } };
 
 
 static bool BuildPreviewCamera(int vp, GhostCamera& c)
@@ -2860,13 +2862,15 @@ static bool TileBuildRuns(const GhostObject& o, TileInst& T, const GhostVec3& ey
 
     GhostVec3 wmin, wmax;
     TileWorldBox(o, wmin, wmax);
+    const float dist = TileBoxDistance(o, wmin, wmax, eye);
+    if (g_world.landDrawDist > 0.0f && dist > g_world.landDrawDist) return false;       // Landscape Draw Distance
 
     // LOD with hysteresis (no flicker at the threshold)
     int lod = 0;
-    if (g_world.lod)
+    if (g_world.lodForce >= 0) { lod = g_world.lodForce > T.maxLod ? T.maxLod : g_world.lodForce; T.lodCur = lod; }
+    else if (g_world.lod)
     {
-        const float dist = TileBoxDistance(o, wmin, wmax, eye);
-        const float thr[3] = { 0.0f, g_world.lodDist1, g_world.lodDist2 };
+        const float thr[3] = { 0.0f, g_world.lodDist1 * g_world.lodBias, g_world.lodDist2 * g_world.lodBias };
         int cur = T.lodCur < 0 ? 0 : (T.lodCur > T.maxLod ? T.maxLod : T.lodCur);
         while (cur < T.maxLod && dist > thr[cur + 1] * 1.04f) cur++;
         while (cur > 0 && dist < thr[cur] * 0.96f) cur--;
@@ -2874,6 +2878,18 @@ static bool TileBuildRuns(const GhostObject& o, TileInst& T, const GhostVec3& ey
         lod = cur;
     }
     else T.lodCur = 0;
+
+    // Frustum culling: padded, and never applied to terrain close to the camera
+    const int   mode = doCull ? g_world.landCullMode : 0;
+    const float pad = g_world.landCullPad;
+    const bool  nearCam = dist <= g_world.landCullSafe;
+    if (mode >= 1 && !nearCam)
+    {
+        GhostVec3 c[8];
+        for (int i = 0; i < 8; i++)
+            c[i] = GhostVec3((i & 1) ? wmax.x : wmin.x, (i & 2) ? wmax.y : wmin.y, (i & 4) ? wmax.z : wmin.z);
+        if (!GhostFrustum_Box8(fr, c, pad)) return false;                                // the whole cell is out of view
+    }
 
     GhostVec3 U, V, N;
     TileAxes(o.tileMap.direction, U, V, N);
@@ -2887,7 +2903,7 @@ static bool TileBuildRuns(const GhostObject& o, TileInst& T, const GhostVec3& ey
     {
         const int r0 = b * B, r1 = (r0 + B < T.ny) ? r0 + B : T.ny;
         bool vis = true;
-        if (doCull)
+        if (mode >= 2 && !nearCam)
         {
             const float vA = T.v0 + (float)r0 * T.cell, vB = T.v0 + (float)r1 * T.cell;
             GhostVec3 c[8];
@@ -2896,7 +2912,7 @@ static bool TileBuildRuns(const GhostObject& o, TileInst& T, const GhostVec3& ey
                 const float pu = (i & 1) ? uB : uA, pv = (i & 2) ? vB : vA, h = (i & 4) ? T.bandMax[b] : T.bandMin[b];
                 c[i] = XformPoint(M, U * pu + V * pv + N * h, 1.0f);
             }
-            vis = GhostFrustum_Box8(fr, c, 2.0f);
+            vis = GhostFrustum_Box8(fr, c, pad);
         }
         if (!vis) { g_wstats.bandsCulled++; continue; }
         g_wstats.bandsDrawn++;
@@ -2911,7 +2927,6 @@ static bool TileBuildRuns(const GhostObject& o, TileInst& T, const GhostVec3& ey
     }
     if (!any) return false;
 
-   
     if (T.skirtCount[lod] > 0) { runs.push_back({ T.skirtFirst[lod], T.skirtCount[lod] }); idxCount += T.skirtCount[lod]; }
 
     g_wstats.trisDrawn += (int)(idxCount / 3u);
@@ -2919,7 +2934,7 @@ static bool TileBuildRuns(const GhostObject& o, TileInst& T, const GhostVec3& ey
 }
 
 // Bounding sphere around the pivot (rotation-proof) with room for wind / displacement and animated models
-static bool ObjectVisible(const GhostObject& o, const GhostFrustum& fr)
+static float ObjectCullRadius(const GhostObject& o)
 {
     const GhostVec3 mn = GhostObject_Min(o), mx = GhostObject_Max(o);
     const float ex = fmaxf(fabsf(mn.x), fabsf(mx.x)) * fabsf(o.scale.x);
@@ -2935,8 +2950,100 @@ static bool ObjectVisible(const GhostObject& o, const GhostFrustum& fr)
         if (m.maps[GHOST_MAP_WPO].textureId > 0) w += fabsf(m.maps[GHOST_MAP_WPO].amount);
         infl = fmaxf(infl, w);
     }
-    r = r * 1.25f + infl + 0.5f;
-    return GhostFrustum_Sphere(fr, o.position, r);
+    return r * 1.25f + infl + 0.5f;
+}
+
+static bool ObjectVisible(const GhostObject& o, const GhostFrustum& fr)
+{
+    return GhostFrustum_Sphere(fr, o.position, ObjectCullRadius(o));
+}
+
+// The culling frustum is a little wider than the camera's, so nothing pops out at the screen edges
+static GhostMat4 CullProj(const GhostMat4& proj)
+{
+    if (g_world.cullMarginDeg <= 0.01f || proj.m[1][1] <= 1e-4f) return proj;
+    const float th = 1.0f / proj.m[1][1];                                   // tan(half vertical FOV)
+    const float wide = tanf(fminf(atanf(th) + g_world.cullMarginDeg * (GHOST_PI / 180.0f), 1.5f));
+    const float k = th / wide;
+    GhostMat4 c = proj;
+    for (int i = 0; i < 4; i++) { c.m[0][i] *= k; c.m[1][i] *= k; }         // scaling the x / y clip rows widens the side planes
+    return c;
+}
+
+// ---- Landscape occlusion: objects behind terrain are skipped. Only unrotated floor Tile Maps are used as occluders. ----
+struct OccCell { const GhostObject* o; float x0, x1, z0, z1; };
+static std::vector<OccCell> g_occCells;
+
+static void BuildOccCells()
+{
+    g_occCells.clear();
+    for (const GhostObject& o : g_scene.objects)
+    {
+        const GhostTileMap& t = o.tileMap;
+        if (!t.enabled || t.direction != 1) continue;
+        if (fabsf(o.rotationDeg.x) > 0.01f || fabsf(o.rotationDeg.y) > 0.01f || fabsf(o.rotationDeg.z) > 0.01f) continue;
+        if (o.scale.x <= 0.0f || o.scale.y <= 0.0f || o.scale.z <= 0.0f) continue;
+        auto ti = g_tileInst.find(o.id);
+        if (ti == g_tileInst.end() || ti->second.slot < 0) continue;       // only streamed-in terrain occludes
+        const float hu = t.gridX * t.tileSize * 0.5f * o.scale.x, hv = t.gridY * t.tileSize * 0.5f * o.scale.z;
+        g_occCells.push_back({ &o, o.position.x - hu, o.position.x + hu, o.position.z - hv, o.position.z + hv });
+    }
+}
+
+static bool TerrainYAt(float x, float z, float& y)
+{
+    for (const OccCell& c : g_occCells)
+    {
+        if (x < c.x0 || x > c.x1 || z < c.z0 || z > c.z1) continue;
+        const GhostObject& o = *c.o;
+        y = o.position.y + GhostTileMap_HeightMesh(o.tileMap, (x - o.position.x) / o.scale.x, (z - o.position.z) / o.scale.z) * o.scale.y;
+        return true;
+    }
+    return false;
+}
+
+static bool RayHitsTerrain(const GhostVec3& eye, const GhostVec3& p)
+{
+    for (int i = 1; i <= 12; i++)
+    {
+        const GhostVec3 q = eye + (p - eye) * ((float)i / 13.0f);
+        float ty;
+        if (TerrainYAt(q.x, q.z, ty) && ty > q.y + g_world.occMargin) return true;
+    }
+    return false;
+}
+
+// Hidden only when both the pivot and the top of the bounds are behind terrain (conservative)
+static bool OccludedByLandscape(const GhostVec3& eye, const GhostVec3& pos, float radius)
+{
+    return RayHitsTerrain(eye, pos) && RayHitsTerrain(eye, GhostVec3(pos.x, pos.y + radius, pos.z));
+}
+
+// ---- Dynamic resolution: the main view's render scale follows the GPU time ----
+static float g_dynScale = 1.0f, g_dynMs = 0.0f, g_dynTimer = 0.0f;
+
+static bool DynResActive() { return g_world.dynRes && (g_playState != GhostPlayState::Editing || g_world.fxInEditor); }
+
+static void UpdateDynamicRes(float dt)
+{
+    if (!DynResActive()) { g_dynScale = 1.0f; g_dynMs = 0.0f; g_dynTimer = 0.0f; g_wstats.renderScale = 1.0f; return; }
+    float ms = g_prof.valid ? (float)g_prof.total : (g_fps > 0.0f ? 1000.0f / g_fps : 0.0f);
+    if (ms <= 0.0f) return;
+    g_dynMs = g_dynMs <= 0.0f ? ms : g_dynMs + (ms - g_dynMs) * 0.1f;
+    g_dynTimer += dt;
+    if (g_dynTimer >= 0.6f)                                               // a resize rebuilds GPU targets, so it is rare and in coarse steps
+    {
+        g_dynTimer = 0.0f;
+        const float target = 1000.0f / g_world.dynTargetFps;
+        float want = g_dynScale;
+        if (g_dynMs > target * 1.02f) want = g_dynScale * sqrtf(target * 0.95f / g_dynMs);             // cost scales with pixels
+        else if (g_dynMs < target * 0.75f) want = g_dynScale * sqrtf(target * 0.88f / g_dynMs);
+        want = fminf(fmaxf(want, g_dynScale - 0.25f), g_dynScale + 0.05f);                            // down fast, up slowly
+        want = floorf(want * 20.0f + 0.5f) / 20.0f;                                                   // 5% steps
+        want = fminf(fmaxf(want, g_world.dynMin), g_world.dynMax);
+        if (fabsf(want - g_dynScale) > 0.001f) { g_dynScale = want; g_dynMs = 0.0f; }                 // re-measure at the new size
+    }
+    g_wstats.renderScale = g_dynScale;
 }
 
 
@@ -2951,7 +3058,7 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
     for (const GhostModEntity& m : g_scene.mods)
     {
         if (preview || m.typeId != GHOST_MOD_SKY) continue;
-        GhostSkyDraw draws[9];
+        GhostSkyDraw draws[12];
         const int n = GhostSky_Build(m, g_scene.textures, g_skyScroll[0], g_skyScroll[1],
             g_cloudScroll[0], g_cloudScroll[1], g_timeSec, draws);
         for (int i = 0; i < n && slot < MAX_SCENE_OBJECTS; i++)
@@ -2969,14 +3076,33 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
 
     if (!drawObjects) return;
     GhostFrustum fr;
-    GhostFrustum_FromVP(fr, proj * view);
+    GhostFrustum_FromVP(fr, CullProj(proj) * view);                  // was: proj * view
     const bool cullOn = g_world.cull != 0 && !preview;
+    const bool fxOn = !preview && !g_inProbeCapture && (g_playState != GhostPlayState::Editing || g_world.fxInEditor != 0);
+    bool occOn = fxOn && g_world.occlusion != 0;
+    if (occOn)
+    {
+        BuildOccCells();
+        float ey;
+        occOn = !g_occCells.empty() && !(TerrainYAt(eye.x, eye.z, ey) && eye.y < ey + 1.0f);   // a camera under the terrain never occludes
+    }
     g_translucent.clear();
+
     for (const GhostObject& o : g_scene.objects)
     {
         if (preview && o.id != soloId) continue;
         if (!o.visible && g_playState != GhostPlayState::Editing) continue;   // hidden in game
         if (cullOn && !o.tileMap.enabled && !ObjectVisible(o, fr)) { g_wstats.objectsCulled++; continue; }
+        float fadeEnd = 0.0f;                                              // object draw distance (0 = off)
+        if (fxOn && !o.tileMap.enabled && o.role != GHOST_ROLE_PLAYER && !(overlays && IsSelected(o.id)))
+        {
+            fadeEnd = o.drawDistance > 0.0f ? o.drawDistance : g_world.objDrawDist;
+            const float r = ObjectCullRadius(o);
+            const float d = (o.position - eye).Length();
+            if (fadeEnd > 0.0f && d - r > fadeEnd) { g_wstats.objectsDistCulled++; continue; }
+            if (occOn && d > g_world.occMinDist && OccludedByLandscape(eye, o.position, r)) { g_wstats.objectsOccluded++; continue; }
+        }
+
         const int       faceCount = GhostObject_DrawFaces(o);
         const GhostMat4 model = GhostObjectModel(o);
         const bool      selected = overlays && IsSelected(o.id);
@@ -3054,7 +3180,7 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
             cb.uvParams[3] = ((float)row + 0.5f) / (float)rows - 0.5f;
             cb.mapParams[2] = 1.0f;                            // clamp
             cb.mapParams[3] = sp.pixelArt ? 1.0f : 0.0f;       // point / linear
-
+            cb.opacityP[2] = fadeEnd; cb.opacityP[3] = g_world.objFadeLen;
             GhostUpdateObjectCB(g_pipeline, slot, &cb);
             GhostDrawMesh(g_rhi, g_pipeline, o.meshId, slot, (unsigned int)(tex > 0 ? tex : 0), 0, 0);
             slot++;
@@ -3091,6 +3217,7 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
             cb.pbr[7] = 1.0f;                                  // this draw uses PBR
             FillMaterialCB(cb, m);
             cb.opacityP[1] = (float)ShadowLightSelector(o);          // Tile Map: which light's shadows apply (0 = all)
+            cb.opacityP[2] = fadeEnd; cb.opacityP[3] = g_world.objFadeLen;
             GhostUpdateObjectCB(g_pipeline, slot, &cb);
             if (m.alphaMode == 2)                                  // translucent: drawn after all opaque work, back to front
             {
@@ -3134,6 +3261,7 @@ static unsigned int ProbeSignature(const GhostVolume& v)        // everything th
 
 static bool CaptureProbe(const GhostVolume& v, int slot)
 {
+    ProbeCaptureGuard probeGuard;
     static const unsigned int kRes[3] = { 64, 128, 256 };
     int ri = (int)(v.p[PROBE_RES] + 0.5f);
     ri = ri < 0 ? 0 : (ri > 2 ? 2 : ri);
@@ -3633,16 +3761,26 @@ static void RenderViewport(int vp)
     // ---- Render resolution: the global main-view setting wins on viewport 0, otherwise the camera's own ----
     int wantW = cam->resW, wantH = cam->resH;
     if (mainView && g_video.resW > 0 && g_video.resH > 0) { wantW = g_video.resW; wantH = g_video.resH; }
+    const bool fixedRes = (wantW > 0 && wantH > 0);
+    bool dynActive = false;                                                  // dynamic resolution (main view only)
+    if (mainView && !preview && DynResActive() && g_dynScale < 0.995f)
+    {
+        const float bw = fixedRes ? (float)wantW : (float)w, bh = fixedRes ? (float)wantH : (float)h;
+        wantW = (int)fmaxf(bw * g_dynScale + 0.5f, 16.0f);
+        wantH = (int)fmaxf(bh * g_dynScale + 0.5f, 16.0f);
+        dynActive = true;
+    }
     const bool         custom = (wantW > 0 && wantH > 0);
+    const int          fitMode = (dynActive && !fixedRes) ? GHOST_FIT_STRETCH : g_video.fit;    // dynamic scaling always fills the window
     const unsigned int rw = custom ? (unsigned int)wantW : w;
     const unsigned int rh = custom ? (unsigned int)wantH : h;
 
     // Where the image sits in the window
     float fx = 0.0f, fy = 0.0f, fw = (float)w, fh = (float)h;
-    if (custom && g_video.fit != GHOST_FIT_STRETCH)
+    if (custom && fitMode != GHOST_FIT_STRETCH)
     {
         float s = fminf((float)w / (float)rw, (float)h / (float)rh);
-        if (g_video.fit == GHOST_FIT_INTEGER && s >= 1.0f) s = floorf(s);
+        if (fitMode == GHOST_FIT_INTEGER && s >= 1.0f) s = floorf(s);
         fw = fmaxf(floorf((float)rw * s), 1.0f);
         fh = fmaxf(floorf((float)rh * s), 1.0f);
         fx = floorf(((float)w - fw) * 0.5f);
@@ -3688,7 +3826,8 @@ static void RenderViewport(int vp)
     GhostVec3 worldUp = { 0.0f, 1.0f, 0.0f };
     GhostVec3 right = worldUp.Cross(forward).Normalize();
     GhostMat4 view = GhostMat4::LookAtLH(eye, eye + forward, worldUp);
-    const GhostMat4 projClean = GhostMat4::PerspectiveFovLH(cam->fovDeg * d2r, (float)rw / (float)rh, g_world.nearPlane, g_world.farPlane);
+    const float fovDeg = (mainView && !preview && g_world.fovOverride > 0.0f) ? g_world.fovOverride : cam->fovDeg;
+    const GhostMat4 projClean = GhostMat4::PerspectiveFovLH(fovDeg * d2r, (float)rw / (float)rh, g_world.nearPlane, g_world.farPlane);
     GhostMat4 proj = projClean;                       // what gets drawn with: jittered while TAA is on
     if (taa)
     {
@@ -4516,7 +4655,7 @@ static void UpdateTileMaps()
 
     GhostWorldStats& st = g_wstats;
     st.cells = st.resident = st.starved = st.loadsLast = st.cellsDrawn = 0;
-    st.bandsDrawn = st.bandsCulled = st.trisDrawn = st.objectsCulled = 0;     // the draw code accumulates these during the frame
+    st.bandsDrawn = st.bandsCulled = st.trisDrawn = st.objectsCulled = st.objectsOccluded = st.objectsDistCulled = 0;     // the draw code accumulates these during the frame
 
     struct Cell { GhostObject* o; TileInst* ti; bool forced; bool want; };
     static std::vector<Cell> cells;
