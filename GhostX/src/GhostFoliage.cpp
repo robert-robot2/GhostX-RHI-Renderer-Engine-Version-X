@@ -134,6 +134,7 @@ void GhostFoliage_Sanitize(GhostFoliageLayer& L)
     L.normalUp = Cf(L.normalUp, 0.0f, 1.0f);
     L.castShadows = Ci(L.castShadows, 0, 2);
     L.shadowDistance = Cf(L.shadowDistance, 0.0f, 2000.0f);
+    if (L.lightSel < -1) L.lightSel = -1;
 }
 
 size_t GhostFoliage_InstanceCount(const GhostFoliageLayer& L)
@@ -316,6 +317,7 @@ int GhostEngine_GetFoliageLayer(int id, GhostFoliageLayerInfo* out)
              L->scatterRadius, L->amount, L->minSpacing, L->heightOffset, L->restOnGround ? 1 : 0,
              L->cullDistance, L->fadeLength, L->colorVariation, L->normalUp,
              L->castShadows, L->shadowLightId, L->receiveShadows ? 1 : 0, L->shadowDistance,
+             L->lightSel,
              (int)GhostFoliage_InstanceCount(*L), (int)L->chunks.size() };
     return 1;
 }
@@ -335,6 +337,7 @@ void GhostEngine_SetFoliageLayer(const GhostFoliageLayerInfo* in)
     L->cullDistance = in->cullDistance; L->fadeLength = in->fadeLength; L->colorVariation = in->colorVariation; L->normalUp = in->normalUp;
     L->castShadows = in->castShadows; L->receiveShadows = in->receiveShadows != 0; L->shadowDistance = in->shadowDistance;
     L->shadowLightId = in->shadowLightId < 0 ? 0 : in->shadowLightId;
+    L->lightSel = in->lightSel < -1 ? -1 : in->lightSel;
     GhostFoliage_Sanitize(*L);
     Dirty();
 }

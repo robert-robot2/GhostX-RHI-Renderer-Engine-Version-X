@@ -286,6 +286,7 @@ struct GhostFoliageLayerInfo
     float cullDistance, fadeLength, colorVariation, normalUp;
     int   castShadows, shadowLightId, receiveShadows;
     float shadowDistance;
+    int   lightSel;
     int   instanceCount, chunkCount;     // read-only
 };
 struct GhostFoliageBrushInfo { int active, erase, onLandscape, onObjects, eraseAll, activeLayerId; };

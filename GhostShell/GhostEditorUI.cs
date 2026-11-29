@@ -1176,7 +1176,7 @@ namespace GhostShell
         [TypeConverter(typeof(AlphaModeConverter))]
         public string AlphaMode
         {
-            get => AlphaModeConverter.Names[Math.Clamp(ReadMat().alphaMode, 0, 1)];
+            get => AlphaModeConverter.Names[Math.Clamp(ReadMat().alphaMode, 0, AlphaModeConverter.Names.Length - 1)];
             set { int i = Array.IndexOf(AlphaModeConverter.Names, value); if (i >= 0) EditMat((ref GhostMaterialInfo m) => m.alphaMode = i); }
         }
 

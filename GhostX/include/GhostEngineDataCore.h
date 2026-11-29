@@ -4482,6 +4482,14 @@ static float Foli_BoxDist(const float* lo, const float* hi, float pad, const Gho
     return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
+static int FoliLightSelector(const GhostFoliageLayer& L)      // same light order as BuildSceneCB
+{
+    if (L.lightSel <= 0) return 0;
+    for (size_t i = 0; i < g_scene.lights.size() && i < GHOST_MAX_LIGHTS; i++)
+        if (g_scene.lights[i].id == L.lightSel) return (int)i + 1;
+    return 0;                                                  // light was deleted: back to all lights
+}
+
 // fadeEnd: the cull distance (main pass) or the shadow distance (shadow pass). The shader thins instances out over fadeLength before it.
 static void FoliFillCB(GhostObjectCB& cb, const GhostFoliageLayer& L, const GhostMaterial& m, float fadeEnd, const GhostMat4& view, const GhostMat4& proj)
 {
@@ -4497,14 +4505,18 @@ static void FoliFillCB(GhostObjectCB& cb, const GhostFoliageLayer& L, const Ghos
     cb.pbr[4] = m.emissive[0]; cb.pbr[5] = m.emissive[1]; cb.pbr[6] = m.emissive[2]; cb.pbr[7] = 1.0f;
     FillMaterialCB(cb, m);
     cb.alphaP[0] = m.alphaMode > 0 ? 1.0f : 0.0f;            // translucent is not supported on foliage: it behaves as masked
-    cb.opacityP[1] = 0.0f;
+    cb.opacityP[1] = 0.0f;  
+
     if (sprite)
-    {
-        cb.pad[1] = (float)((L.alphaClip ? 1 : 0) | (L.unlit ? 2 : 0) | 4);       // same flags as a Sprite Actor
+        {
+            cb.pad[1] = (float)((L.alphaClip ? 1 : 0) | ((L.unlit || L.lightSel < 0) ? 2 : 0) | 4);
         cb.uvParams[0] = 1.0f; cb.uvParams[1] = 1.0f; cb.uvParams[2] = 0.0f; cb.uvParams[3] = 0.0f;   // the frame is chosen in the vertex shader
         cb.mapParams[0] = 0.0f; cb.mapParams[1] = 0.0f; cb.mapParams[2] = 1.0f; cb.mapParams[3] = L.pixelArt ? 1.0f : 0.0f;
         cb.alphaP[0] = 0.0f;
     }
+    else cb.pad[1] = (L.unlit || L.lightSel < 0) ? 2.0f : 0.0f;   // mesh layers can be unlit too
+    cb.tileP[7] = (float)FoliLightSelector(L);                    // PS: tileP[1].w, free slot
+
     float minY, h;
     GhostFoliage_MeshBase(L, minY, h);
     const bool sheet = sprite && (L.cols * L.rows > 1);

@@ -41,7 +41,7 @@ struct GhostFoliageChunk
     X(restOnGround) X(heightOffset) \
     X(scatterRadius) X(amount) X(minSpacing) \
     X(cullDistance) X(fadeLength) X(colorVariation) X(normalUp) \
-    X(castShadows) X(shadowLightId) X(receiveShadows) X(shadowDistance)
+    X(castShadows) X(shadowLightId) X(receiveShadows) X(shadowDistance) X(lightSel)
 
 struct GhostFoliageLayer
 {
@@ -82,8 +82,8 @@ struct GhostFoliageLayer
     int   castShadows = 0;                      // 0 off, 1 every light, 2 only shadowLightId
     int   shadowLightId = 0;
     bool  receiveShadows = true;
-    float shadowDistance = 40.0f;               // only chunks this close to the camera are drawn into the shadow maps
-
+    float shadowDistance = 40.0f;               // only chunks this close to the camera are drawn into the shadow maps   
+    int   lightSel = 0;                         // 0 all lights, -1 unlit, >0 = only the light with this id
     // ---- materials (PBR). Sprite layers use faces[0]. Mesh layers use one entry per material slot of the mesh ----
     GhostMaterial faces[GHOST_MAX_FACES];
 

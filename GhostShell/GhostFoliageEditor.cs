@@ -24,7 +24,18 @@ namespace GhostShell
             return list;
         }
     }
-
+    internal sealed class FoliageLitByConverter : StringConverter
+    {
+        public const string All = "All Lights", Unlit = "Unlit (ignore lights)";
+        public override bool GetStandardValuesSupported(ITypeDescriptorContext? c) => true;
+        public override bool GetStandardValuesExclusive(ITypeDescriptorContext? c) => true;
+        public override StandardValuesCollection GetStandardValues(ITypeDescriptorContext? c)
+        {
+            var l = new List<string> { All, Unlit };
+            foreach (var (_, name) in GhostEntityList.Of(1)) l.Add(name);
+            return new StandardValuesCollection(l);
+        }
+    }
     internal sealed class FoliageMeshConverter : StringConverter
     {
         public override bool GetStandardValuesSupported(ITypeDescriptorContext? context) => true;
@@ -228,6 +239,28 @@ namespace GhostShell
         [Category("Shadows"), DisplayName("Shadow Distance (casters nearer than this)")]
         public float ShadowDistance { get => G().shadowDistance; set => E((ref GhostFoliageLayerInfo i) => i.shadowDistance = value); }
 
+        [Category("Lighting"), DisplayName("Lit By (light source)"), TypeConverter(typeof(FoliageLitByConverter))]
+        public string LitBy
+        {
+            get
+            {
+                int s = G().lightSel;
+                if (s < 0) return FoliageLitByConverter.Unlit;
+                if (s > 0) { string n = GhostNames.Of(s); if (n.Length > 0) return n; }
+                return FoliageLitByConverter.All;
+            }
+            set
+            {
+                int sel = 0;
+                if (value == FoliageLitByConverter.Unlit) sel = -1;
+                else if (value != FoliageLitByConverter.All)
+                    foreach (var (id, name) in GhostEntityList.Of(1)) if (name == value) sel = id;
+                E((ref GhostFoliageLayerInfo i) => i.lightSel = sel);
+            }
+        }
+
+
+
         // ---- Material (PBR) ----
         [Category("Material"), DisplayName("Material Slot"), TypeConverter(typeof(FoliageFaceConverter))]
         public string MaterialSlot
@@ -265,7 +298,7 @@ namespace GhostShell
         [Category("Material"), DisplayName("Alpha Mode"), TypeConverter(typeof(AlphaModeConverter))]
         public string AlphaMode
         {
-            get => AlphaModeConverter.Names[Math.Clamp(ReadMat().alphaMode, 0, 1)];
+            get => AlphaModeConverter.Names[Math.Clamp(ReadMat().alphaMode, 0, AlphaModeConverter.Names.Length - 1)];
             set { int i = Array.IndexOf(AlphaModeConverter.Names, value); if (i >= 0) EditMat((ref GhostMaterialInfo m) => m.alphaMode = i); }
         }
         [Category("Material"), DisplayName("Alpha Source"), TypeConverter(typeof(AlphaSourceConverter))]

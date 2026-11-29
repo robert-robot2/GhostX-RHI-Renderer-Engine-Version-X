@@ -102,6 +102,7 @@ cbuffer ObjectBuffer : register(b0)       // same layout as MVPBuffer in GhostVS
     float4 opacityP;                      // x opacity
     float4 tileP[2];                      // Tile Map: [0] x weight texture A, y weight texture B, z layer of this pass / [1] x gridX, y gridY, z 1 = checker look
     float4 sssP;                          // x transmission, y density, z min thickness
+    float4 foliP[3];      // foliage: [1].w = normal-up blend (0 for everything else)
 };
 
 Texture2D gTex[256] : register(t0, space1);   // linear views, indexed by texture id
@@ -626,6 +627,12 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
     }
     float3 N = normalize(input.worldNormal);
     if (!isFront) N = -N;
+
+    if (foliP[1].w > 0.0f)                                   // foliage soft lighting, after the back-face flip
+    {
+        float3 nu = lerp(N, float3(0.0f, 1.0f, 0.0f), foliP[1].w);
+        if (dot(nu, nu) > 1e-6f) N = normalize(nu);
+    }
     // Tile Map "Shade Flat": the face normal from screen-space derivatives (tileP[0].w is set by the engine)
     if (tileP[0].w > 0.5f)
     {
@@ -726,8 +733,10 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
     float3 diffuseSum = float3(0.0f, 0.0f, 0.0f);
     float3 specSum = float3(0.0f, 0.0f, 0.0f);
 
+    const int litSel = (int)(tileP[1].w + 0.5f);   // foliage: 0 = every light, n = only light n-1
     for (uint i = 0; i < lightCount; i++)
     {
+        if (litSel > 0 && litSel != (int)i + 1) continue;
         Light  L = lights[i];
         int    type = (int)(L.dirType.w + 0.5f);
         float3 radiance = L.colorIntensity.rgb * L.colorIntensity.w;

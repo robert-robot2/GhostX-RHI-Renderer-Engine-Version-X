@@ -19,6 +19,7 @@ cbuffer MVPBuffer : register(b0)          // the full object layout (same as Obj
     float4 wpoP;
     float4 opacityP;
     float4 tileP[2];      // Tile Map data (the PS reads it). Kept here so the layout lines up
+    float4 sssP;          // ADD THIS: the C++ struct has it before foliP
     float4 foliP[3];      // foliage: [0] flags, color variation, cols, rows / [1] anim fps, mesh min Y, mesh height, normal-up / [2] fade start, fade end
 };
 
@@ -318,7 +319,7 @@ FoliOut FoliCore(FoliVSInput i)
     wp.z += cos(ph * 0.83f + ip.z * 0.6f + ip.x * 0.4f) * sway;
 
     float3 n = normalize(R * i.normal.x + U * i.normal.y + F * i.normal.z);
-    n = normalize(lerp(n, float3(0.0f, 1.0f, 0.0f), foliP[1].w));
+  //  n = normalize(lerp(n, float3(0.0f, 1.0f, 0.0f), foliP[1].w));
 
     float2 uv = i.uv;
     if ((flags & 2u) != 0u)            // sprite sheet: each instance runs its own frame (fps 0 = a fixed random frame per instance)

@@ -22,6 +22,7 @@ namespace GhostShell
         public float cullDistance, fadeLength, colorVariation, normalUp;
         public int castShadows, shadowLightId, receiveShadows;
         public float shadowDistance;
+        public int lightSel;
         public int instanceCount, chunkCount;        // read-only
     }
 
