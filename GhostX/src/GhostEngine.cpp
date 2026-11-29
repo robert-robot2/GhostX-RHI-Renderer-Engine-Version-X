@@ -3975,7 +3975,7 @@ static void RenderViewport(int vp)
         GhostProf_Mark(g_rhi, g_prof, GP_SHADOW);
     }
     sceneCB.outP[0] = (float)(int)GhostFmt().mode;  sceneCB.outP[1] = GhostFmt().paperWhite;
-
+    sceneCB.outP[2] = (float)g_world.texMip;        sceneCB.outP[3] = (float)AnisoIndex();
     GhostUpdateSceneCB(g_pipeline, &sceneCB);
 
     // ---- Draw scene objects (one draw per run of faces that share a material) ----

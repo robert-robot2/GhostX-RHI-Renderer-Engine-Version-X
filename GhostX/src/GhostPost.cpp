@@ -1545,7 +1545,7 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
 
 
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
-        rsd.NumParameters = 2;
+        rsd.NumParameters = 3;
         rsd.pParameters = rp;
         rsd.NumStaticSamplers = 1;
         rsd.pStaticSamplers = &samp;
@@ -1554,15 +1554,18 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
             FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&t.rootSig))))
             return GHOST_FAIL;
     }
-    // ---- bloom root signature: table of 1 SRV + 8 constants + sampler ----
+    // ---- bloom root signature: t0 source, 8 constants, t1 exposure + sampler ----
     {
         D3D12_DESCRIPTOR_RANGE range = {};
         range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         range.NumDescriptors = 1;
-        range.BaseShaderRegister = 1;
+        range.BaseShaderRegister = 0;               // t0: source image
         range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-        D3D12_ROOT_PARAMETER rp[2] = {};
+        D3D12_DESCRIPTOR_RANGE exr = range;
+        exr.BaseShaderRegister = 1;                 // t1: auto exposure
+
+        D3D12_ROOT_PARAMETER rp[3] = {};
         rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         rp[0].DescriptorTable.NumDescriptorRanges = 1;
         rp[0].DescriptorTable.pDescriptorRanges = &range;
@@ -1571,6 +1574,10 @@ GhostResult GhostPost_Init(IGhostRHI* rhi, GhostPost& t)
         rp[1].Constants.ShaderRegister = 0;
         rp[1].Constants.Num32BitValues = 8;
         rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[2].DescriptorTable.NumDescriptorRanges = 1;
+        rp[2].DescriptorTable.pDescriptorRanges = &exr;
+        rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
         rsd.NumParameters = 3;
