@@ -203,7 +203,8 @@ static std::vector<float> g_boneScratch;
 
 static int g_colorModeWanted = 0;     // 0 SDR, 1 HDR10, 2 scRGB (set before Init)
 static int g_scenePrecise = 0;        // 1 = RGBA16F scene even in SDR
-
+static int g_shadowDebug = 0;
+static int EffCascades() { const int cap = (g_world.lightQuality & 3) + 1; return g_scene.shadowCascades < cap ? g_scene.shadowCascades : cap; }   // Lighting Quality caps cascades: 1 / 2 / 3 / 4
 
 
 static void FreeSkinInstance(int objectId)
@@ -710,7 +711,7 @@ static void BuildSceneCB(const GhostScene& s, GhostSceneCB& out, float timeSec)
     const float d2r = GHOST_PI / 180.0f;
     out = {};
     out.flickGlobal[0] = timeSec;
-
+    out.flickGlobal[1] = (float)g_shadowDebug;
     float amb = s.ambientIntensity;
     for (const GhostModEntity& m : s.mods)
         if (m.typeId == GHOST_MOD_SKY) { amb = GhostSky_AmbientIntensity(m, amb); break; }
@@ -753,6 +754,7 @@ static void BuildSceneCB(const GhostScene& s, GhostSceneCB& out, float timeSec)
         g.dirType[3] = (float)(int)l.type;
         g.colorIntensity[0] = l.color[0]; g.colorIntensity[1] = l.color[1];
         g.colorIntensity[2] = l.color[2]; g.colorIntensity[3] = l.intensity * l.celestialFade;
+        g.lshadow[0] = l.shadowStrength; g.lshadow[1] = l.shadowBias; g.lshadow[2] = l.shadowSoft;
         g.rectRight[0] = right.x; g.rectRight[1] = right.y; g.rectRight[2] = right.z;
         g.rectRight[3] = l.width * 0.5f;
         g.rectUp[0] = up.x; g.rectUp[1] = up.y; g.rectUp[2] = up.z;
@@ -1420,7 +1422,7 @@ int GhostEngine_GetLight(int id, GhostLightInfo* out)
                 l.color[0], l.color[1], l.color[2],
                 l.intensity, l.range, l.width, l.height,
                 l.innerDeg, l.outerDeg, l.shadowObjects ? 1 : 0, l.shadowLandscape ? 1 : 0,
-                l.spinYaw, l.spinPitch, l.volumetric, l.celestial };
+                l.spinYaw, l.spinPitch, l.volumetric, l.celestial, l.shadowStrength, l.shadowBias, l.shadowSoft };
             return 1;
         }
     return 0;
@@ -1448,6 +1450,9 @@ void GhostEngine_SetLight(const GhostLightInfo* in)
             l.spinPitch = cf(in->spinPitch, -720.0f, 720.0f);
             l.volumetric = cf(in->volumetric, 0.0f, 5.0f);
             l.celestial = (in->celestial < 0 || l.type != GhostLightType::Directional) ? 0 : (in->celestial > 2 ? 2 : in->celestial);
+            l.shadowStrength = cf(in->shadowStrength, 0.0f, 1.0f);
+            l.shadowBias = cf(in->shadowBias, 0.0f, 8.0f);
+            l.shadowSoft = cf(in->shadowSoft, 0.25f, 4.0f);
             return;                                    // type is fixed at creation
         }
 }
@@ -1568,12 +1573,16 @@ static bool HasMaskedFace(const GhostObject& o)
         if (o.faces[f].alphaMode == 1 && o.faces[f].textureId > 0) return true;
     return false;
 }
+static float ObjectCullRadius(const GhostObject& o);
 
-static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const GhostVec3& forward, unsigned int rw, unsigned int rh)
+static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const GhostVec3& forward, unsigned int rw, unsigned int rh,
+    float tanHalfY = 0.0f, float aspect = 1.0f)       // tanHalfY 0 = no camera frustum known (probe capture): no cascades
 {
     for (unsigned int i = 0; i < GHOST_MAX_LIGHTS; i++) cb.lights[i].shadow[0] = -1.0f;   // "no shadow" by default
     cb.shadowGlobal[0] = 0.0f;
     cb.shadowGlobal[1] = (float)g_pipeline->shadowSize;
+    cb.shadowGlobal[3] = g_scene.shadowSlopeBias;
+    if (tanHalfY > 0.0f) g_wstats.shadowSlices = g_wstats.shadowDraws = g_wstats.shadowLightsOff = 0;
     if (!g_scene.shadowsEnabled || g_scene.shadowStrength <= 0.0f || cb.lightCount == 0) return;
 
     bool anyLight = false;
@@ -1583,7 +1592,7 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
     const bool playing = g_playState != GhostPlayState::Editing;
 
     // ---- casters: written once into the shadow constant buffer, reused by every slice ----
-    struct Caster { const GhostObject* o; unsigned int slot, tex, first, count; };
+    struct Caster { const GhostObject* o; unsigned int slot, tex, first, count; float radius; };
     static std::vector<Caster> casters;
     casters.clear();
 
@@ -1601,7 +1610,8 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
         bmin.x = fminf(bmin.x, o.position.x - r); bmax.x = fmaxf(bmax.x, o.position.x + r);
         bmin.y = fminf(bmin.y, o.position.y - r); bmax.y = fmaxf(bmax.y, o.position.y + r);
         bmin.z = fminf(bmin.z, o.position.z - r); bmax.z = fmaxf(bmax.z, o.position.z + r);
-
+        if (g_scene.shadowMinCaster > 0.0f && !o.tileMap.enabled && r * 2.0f < g_scene.shadowMinCaster) continue;   // too small to be worth a shadow
+        const float cr = ObjectCullRadius(o);
         if ((o.shadowMode == 0 && !o.tileMap.enabled) || slot >= GHOST_SHADOW_CB_SLOTS) continue;
 
         GhostObjectCB c = {};
@@ -1635,7 +1645,7 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
                         tex = (unsigned int)m.textureId;
                     }
                     GhostUpdateShadowCB(g_pipeline, slot, &cc);
-                    casters.push_back({ &o, slot, tex, a.first, runCount });
+                    casters.push_back({ &o, slot, tex, a.first, runCount, cr });
                     slot++;
                 }
                 f = g;
@@ -1658,7 +1668,7 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
             texIdx = (unsigned int)(tex > 0 ? tex : 0);
         }
         GhostUpdateShadowCB(g_pipeline, slot, &c);
-        casters.push_back({ &o, slot, texIdx, 0, 0 });
+        casters.push_back({ &o, slot, texIdx, 0, 0, cr });
         slot++;
     }
     static std::vector<FoliShadowCaster> foliCasters;
@@ -1672,8 +1682,27 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
     const bool  fit = fitR >= 1.0f && fitR < R;                        // a small scene already fits, so it keeps the old way
     if (fit) { R = fitR; center = eye + forward * R; }
 
+    const int   cascMax = (tanHalfY > 0.0f) ? EffCascades() : 1;
+    const float camK2 = tanHalfY * tanHalfY * (1.0f + aspect * aspect);   // squared radial slope of the view frustum corners
+    bool        cascUsed = false;
+
+    auto sceneRange = [&](const GhostVec3& d, float& tmin, float& tmax)   // extent of everything along the light direction
+        {
+            tmin = 1e30f; tmax = -1e30f;
+            for (int i = 0; i < 8; i++)
+            {
+                const GhostVec3 q((i & 1) ? bmax.x : bmin.x, (i & 2) ? bmax.y : bmin.y, (i & 4) ? bmax.z : bmin.z);
+                const float t = q.Dot(d);
+                tmin = fminf(tmin, t); tmax = fmaxf(tmax, t);
+            }
+        };
+
     // ---- one job per map slice ----
-    struct Job { const GhostLight* light; int slice; float vp[16]; float posFar[4]; float mode; };
+    struct Job
+    {
+        const GhostLight* light; int slice; float vp[16]; float posFar[4]; float mode;
+        bool cull = false; GhostVec3 c = { 0, 0, 0 }, lr = { 1, 0, 0 }, lu = { 0, 1, 0 }; float R = 0.0f;     // cascade box: casters outside it are skipped
+    };
     static std::vector<Job> jobs;
     jobs.clear();
 
@@ -1691,7 +1720,7 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
     static const GhostVec3 kFaceUp[6] = { { 0, 1, 0 },{ 0, 1, 0 },{ 0, 0, 1 },{ 0, 0, 1 },{ 0, 1, 0 },{ 0, 1, 0 } };
     const float kTanHalf = 1.05f;                              // a little wider than 90 degrees, so soft edges stay inside a face
 
-    int next = 0;
+    int next = 0, lightsOff = 0;
     for (size_t li = 0; li < g_scene.lights.size() && li < cb.lightCount; li++)
     {
         const GhostLight& l = g_scene.lights[li];
@@ -1705,8 +1734,10 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
 
         const bool dirL = (l.type == GhostLightType::Directional);
         const bool spotL = (l.type == GhostLightType::Spot);
-        const int need = (dirL || spotL) ? 1 : 6;
-        if (next + need > (int)GHOST_SHADOW_SLICES) continue;       // out of maps: this light casts no shadows
+        int nc = 1;                                                    // cascades for this light (directional only)
+        if (dirL && cascMax > 1) { nc = cascMax; if (nc > (int)GHOST_SHADOW_SLICES - next) nc = (int)GHOST_SHADOW_SLICES - next; }
+        const int need = dirL ? nc : (spotL ? 1 : 6);
+        if (need < 1 || next + need >(int)GHOST_SHADOW_SLICES) { lightsOff++; continue; }       // out of maps: this light casts no shadows
 
         GhostGPULight& g = cb.lights[li];
         g.shadow[0] = (float)next;
@@ -1715,21 +1746,69 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
         {
             const GhostVec3 dir = LightForward(l).Normalize();
             const GhostVec3 up = fabsf(dir.y) > 0.99f ? GhostVec3(0, 0, 1) : GhostVec3(0, 1, 0);
-            const float texelW = (2.0f * R) / (float)g_pipeline->shadowSize;
-            GhostVec3 c = center;
-            if (fit)                                       // snap to the texel grid, so shadows don't shimmer when the camera moves
+            g.casc0[2] = g_scene.shadowFadeFrac;
+            g.casc0[3] = g_scene.shadowDistance;
+
+            if (nc > 1)                                                // ---- cascades: each one fits a slice of the camera frustum ----
             {
-                const GhostVec3 lr = up.Cross(dir).Normalize();
-                const GhostVec3 lu = dir.Cross(lr);
-                const float cx = c.Dot(lr), cy = c.Dot(lu);
-                c = c + lr * (floorf(cx / texelW + 0.5f) * texelW - cx) + lu * (floorf(cy / texelW + 0.5f) * texelW - cy);
+                const GhostVec3 lr = up.Cross(dir).Normalize(), lu = dir.Cross(lr);
+                float tmn, tmx;
+                sceneRange(dir, tmn, tmx);
+                const float zNear = fmaxf(g_world.nearPlane, 0.3f);
+                float zFar = g_scene.shadowDistance > 0.0f ? g_scene.shadowDistance : g_world.farPlane;
+                zFar = fmaxf(fminf(zFar, g_world.farPlane), zNear + 1.0f);
+                g.casc0[0] = (float)nc;
+                g.casc0[1] = g_scene.shadowCascadeBlend;
+                g.casc0[3] = zFar;
+                float zPrev = zNear;
+                for (int ci = 0; ci < nc; ci++)
+                {
+                    const float f = (float)(ci + 1) / (float)nc;
+                    const float zLog = zNear * powf(zFar / zNear, f), zLin = zNear + (zFar - zNear) * f;
+                    const float z1 = (ci == nc - 1) ? zFar : zLin + (zLog - zLin) * g_scene.shadowSplitLambda;
+                    const float z0 = zPrev;
+                    zPrev = z1;
+                    const float zc = fminf((z0 + z1) * 0.5f * (1.0f + camK2), z1);          // bounding sphere of the slice, on the view axis
+                    float Rc = sqrtf((z1 - zc) * (z1 - zc) + camK2 * z1 * z1);
+                    Rc = ceilf(Rc * 8.0f) / 8.0f;                                            // the size never changes frame to frame
+                    const float texelW = (2.0f * Rc) / (float)g_pipeline->shadowSize;
+                    GhostVec3 c = eye + forward * zc;
+                    if (g_scene.shadowStabilize)                                             // snap to the texel grid, so shadows don't shimmer
+                    {
+                        const float cx = c.Dot(lr), cy = c.Dot(lu);
+                        c = c + lr * (floorf(cx / texelW + 0.5f) * texelW - cx) + lu * (floorf(cy / texelW + 0.5f) * texelW - cy);
+                    }
+                    const float nd = fminf(fmaxf(Rc * 2.0f, c.Dot(dir) - tmn + 1.0f), 3000.0f);   // starts before the nearest object toward the light
+                    const float farW = nd + Rc * 2.0f;
+                    const GhostMat4 vpm = GhostMat4::OrthoLH(2.0f * Rc, 2.0f * Rc, 0.0f, farW) * GhostMat4::LookAtLH(c - dir * nd, c, up);
+                    g.casc1[ci] = texelW;
+                    g.casc2[ci] = farW;
+                    push(l, next + ci, vpm, c, farW, 0.0f);
+                    Job& jb = jobs.back();
+                    jb.cull = true; jb.c = c; jb.lr = lr; jb.lu = lu; jb.R = Rc * 1.02f;
+                }
+                g.shadow[1] = g.casc2[0];                              // cascade 0 doubles as the "classic" map (subsurface thickness uses it)
+                g.shadow[2] = g.casc1[0];
+                cascUsed = true;
             }
-            const GhostVec3 from = c - dir * (R * 2.0f);
-            const float farW = R * 4.0f;
-            const GhostMat4 vpm = GhostMat4::OrthoLH(2.0f * R, 2.0f * R, 0.0f, farW) * GhostMat4::LookAtLH(from, c, up);
-            g.shadow[1] = farW;
-            g.shadow[2] = texelW;
-            push(l, next, vpm, c, farW, 0.0f);
+            else                                                       // ---- one map (the old way) ----
+            {
+                const float texelW = (2.0f * R) / (float)g_pipeline->shadowSize;
+                GhostVec3 c = center;
+                if (fit && g_scene.shadowStabilize)
+                {
+                    const GhostVec3 lr = up.Cross(dir).Normalize();
+                    const GhostVec3 lu = dir.Cross(lr);
+                    const float cx = c.Dot(lr), cy = c.Dot(lu);
+                    c = c + lr * (floorf(cx / texelW + 0.5f) * texelW - cx) + lu * (floorf(cy / texelW + 0.5f) * texelW - cy);
+                }
+                const GhostVec3 from = c - dir * (R * 2.0f);
+                const float farW = R * 4.0f;
+                const GhostMat4 vpm = GhostMat4::OrthoLH(2.0f * R, 2.0f * R, 0.0f, farW) * GhostMat4::LookAtLH(from, c, up);
+                g.shadow[1] = farW;
+                g.shadow[2] = texelW;
+                push(l, next, vpm, c, farW, 0.0f);
+            }
         }
         else if (spotL)
         {
@@ -1755,19 +1834,32 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
         }
         next += need;
     }
+    if (tanHalfY > 0.0f) { g_wstats.shadowSlices = next; g_wstats.shadowLightsOff = lightsOff; }
     if (jobs.empty()) return;
 
     cb.shadowGlobal[0] = g_scene.shadowStrength;
-    cb.shadowGlobal[2] = (fit && g_scene.shadowFilterLod) ? g_scene.shadowDistance * g_scene.shadowFilterLodFrac : 0.0f;
+    cb.shadowGlobal[2] = ((fit || cascUsed) && g_scene.shadowFilterLod) ? g_scene.shadowDistance * g_scene.shadowFilterLodFrac : 0.0f;
     GhostShadowBegin(g_rhi, g_pipeline);
     for (const Job& j : jobs)
     {
         GhostShadowSlice(g_rhi, g_pipeline, j.slice, j.vp, j.posFar, j.mode);
         for (const Caster& c : casters)
-            if (ShadowEligible(*c.o, *j.light)) GhostShadowDraw(g_rhi, g_pipeline, DrawMeshOf(*c.o), c.slot, c.tex, c.first, c.count);
+        {
+            if (!ShadowEligible(*c.o, *j.light)) continue;
+            if (j.cull)                                                // the caster's bounding sphere must overlap this cascade's box
+            {
+                const GhostVec3 dlt = c.o->position - j.c;
+                if (fabsf(dlt.Dot(j.lr)) > j.R + c.radius || fabsf(dlt.Dot(j.lu)) > j.R + c.radius) continue;
+            }
+            GhostShadowDraw(g_rhi, g_pipeline, DrawMeshOf(*c.o), c.slot, c.tex, c.first, c.count);
+            g_wstats.shadowDraws++;
+        }
         for (const FoliShadowCaster& fc : foliCasters)
             if (FoliShadowEligible(*fc.layer, *j.light))
+            {
                 GhostShadowDrawInstanced(g_rhi, g_pipeline, fc.meshId, fc.slot, fc.tex, fc.gpu->buf, fc.gpu->count, fc.first, fc.count);
+                g_wstats.shadowDraws++;
+            }
     }
     GhostShadowEnd(g_rhi, g_pipeline, rw, rh);
 }
@@ -3971,7 +4063,7 @@ static void RenderViewport(int vp)
         FillFogCB(sceneCB, eye, forward, right, proj, rw, rh, taa);
         FillSsrCB(sceneCB, vp, postFx);
         GhostProf_Mark(g_rhi, g_prof, GP_PRESHADOW);
-        RenderShadowPass(sceneCB, eye, forward, rw, rh);
+        RenderShadowPass(sceneCB, eye, forward, rw, rh, 1.0f / projClean.m[1][1], (float)rw / (float)rh);
         GhostProf_Mark(g_rhi, g_prof, GP_SHADOW);
     }
     sceneCB.outP[0] = (float)(int)GhostFmt().mode;  sceneCB.outP[1] = GhostFmt().paperWhite;
@@ -4302,6 +4394,9 @@ struct UndoSnap
     float shadowSoftness = 1.0f, shadowBias = 1.0f, shadowNormalBias = 1.0f, shadowDistance = 30.0f;
     bool  shadowFilterLod = false;
     float shadowFilterLodFrac = 0.45f;
+    int   shadowCascades = 1;
+    float shadowSplitLambda = 0.7f, shadowCascadeBlend = 0.1f, shadowFadeFrac = 0.0f, shadowSlopeBias = 0.0f, shadowMinCaster = 0.0f;
+    bool  shadowStabilize = true;
     std::string music, ambience;
     int   activeCameraId = 0, gameStartCameraId = 0, nextId = 1;
     std::vector<GhostVolume> volumes;
@@ -4325,6 +4420,9 @@ static void UndoCapture(UndoSnap& s)
     s.shadowRes = g_scene.shadowRes; s.shadowFilter = g_scene.shadowFilter; s.shadowSoftness = g_scene.shadowSoftness;
     s.shadowBias = g_scene.shadowBias; s.shadowNormalBias = g_scene.shadowNormalBias; s.shadowDistance = g_scene.shadowDistance;
     s.shadowFilterLod = g_scene.shadowFilterLod; s.shadowFilterLodFrac = g_scene.shadowFilterLodFrac;
+    s.shadowCascades = g_scene.shadowCascades; s.shadowSplitLambda = g_scene.shadowSplitLambda; s.shadowCascadeBlend = g_scene.shadowCascadeBlend;
+    s.shadowFadeFrac = g_scene.shadowFadeFrac; s.shadowSlopeBias = g_scene.shadowSlopeBias; s.shadowMinCaster = g_scene.shadowMinCaster;
+    s.shadowStabilize = g_scene.shadowStabilize;
     s.activeCameraId = g_scene.activeCameraId; s.gameStartCameraId = g_scene.gameStartCameraId; s.nextId = g_scene.nextId;
     s.music = g_scene.music; s.ambience = g_scene.ambience;
     s.volumes = g_scene.volumes;
@@ -4371,6 +4469,9 @@ static void UndoRestore(const UndoSnap& s)
     g_scene.shadowRes = s.shadowRes; g_scene.shadowFilter = s.shadowFilter; g_scene.shadowSoftness = s.shadowSoftness;
     g_scene.shadowBias = s.shadowBias; g_scene.shadowNormalBias = s.shadowNormalBias; g_scene.shadowDistance = s.shadowDistance;
     g_scene.shadowFilterLod = s.shadowFilterLod; g_scene.shadowFilterLodFrac = s.shadowFilterLodFrac;
+    g_scene.shadowCascades = s.shadowCascades; g_scene.shadowSplitLambda = s.shadowSplitLambda; g_scene.shadowCascadeBlend = s.shadowCascadeBlend;
+    g_scene.shadowFadeFrac = s.shadowFadeFrac; g_scene.shadowSlopeBias = s.shadowSlopeBias; g_scene.shadowMinCaster = s.shadowMinCaster;
+    g_scene.shadowStabilize = s.shadowStabilize;
     g_scene.music = s.music; g_scene.ambience = s.ambience;
     g_scene.activeCameraId = s.activeCameraId; g_scene.gameStartCameraId = s.gameStartCameraId;
     g_scene.volumes = s.volumes;

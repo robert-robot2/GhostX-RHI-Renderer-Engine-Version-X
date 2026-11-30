@@ -33,6 +33,7 @@ struct GhostLightInfo
     float spinYaw, spinPitch;                 // deg/sec while playing
     float volumetric;                         // god rays strength
     int   celestial;                          // 0 manual, 1 follows the Sky Sphere sun, 2 follows its moon (Directional only)
+    float shadowStrength, shadowBias, shadowSoft;
 };
 struct GhostFogInfo
 {
@@ -161,7 +162,11 @@ struct GhostSoundInfo
 
 typedef int(__cdecl* GhostFontProviderFn)(const char* utf8AbsPath);   // returns a font slot, 0 = failed
 typedef void(__cdecl* GhostLoadProgressFn)(const char* utf8Kind, const char* utf8Name);
-struct GhostShadowTuning { int filter; float softness, bias, normalBias, distance; int filterLod; float filterLodFrac; };
+struct GhostShadowTuning
+{
+    int filter; float softness, bias, normalBias, distance; int filterLod; float filterLodFrac;
+    int cascades; float splitLambda, cascadeBlend, fadeFrac, slopeBias, minCaster; int stabilize;    // Phase 4 (keep this order)
+};
 struct GhostMapInfo { int textureId; float amount; int channel; int invert; };
 
 struct GhostPostInfo
@@ -270,6 +275,7 @@ struct GhostWorldStatsInfo
     float lastLoadMs;
     int   objectsOccluded, objectsDistCulled;
     float renderScale;
+    int   shadowSlices, shadowDraws, shadowLightsOff;
 };
 
 struct GhostFoliageLayerInfo
@@ -663,4 +669,7 @@ extern "C"
     GHOST_API void  GhostEngine_SetPaperWhite(float nits);  // 80..1000, live
     GHOST_API int  GhostEngine_GetObjectDrawDistance(int objectId, float* dist);   // 0 = scene default
     GHOST_API void GhostEngine_SetObjectDrawDistance(int objectId, float dist);
+
+    GHOST_API void GhostEngine_SetShadowDebug(int on);      // tints each cascade a different colour
+    GHOST_API int  GhostEngine_GetShadowDebug();
 }

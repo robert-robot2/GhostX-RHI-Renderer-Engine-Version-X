@@ -811,6 +811,8 @@ void GhostEngine_ClearScene()
     g_scene.shadowRes = 1024;
     g_scene.shadowFilter = 2; g_scene.shadowSoftness = 1.0f; g_scene.shadowBias = 1.0f;
     g_scene.shadowNormalBias = 1.0f; g_scene.shadowDistance = 30.0f; g_scene.shadowFilterLod = false; g_scene.shadowFilterLodFrac = 0.45f;
+    g_scene.shadowCascades = 1; g_scene.shadowSplitLambda = 0.7f; g_scene.shadowCascadeBlend = 0.1f; g_scene.shadowFadeFrac = 0.0f;
+    g_scene.shadowSlopeBias = 0.0f; g_scene.shadowMinCaster = 0.0f; g_scene.shadowStabilize = true;
     g_scene.nextId = 1;
     g_scene.music.clear(); g_scene.ambience.clear();
     g_scene.selectedId = 0;
@@ -2831,7 +2833,9 @@ void GhostEngine_GetShadowTuning(GhostShadowTuning* out)
 {
     if (!out) return;
     *out = { g_scene.shadowFilter, g_scene.shadowSoftness, g_scene.shadowBias, g_scene.shadowNormalBias, g_scene.shadowDistance,
-          g_scene.shadowFilterLod ? 1 : 0, g_scene.shadowFilterLodFrac };
+          g_scene.shadowFilterLod ? 1 : 0, g_scene.shadowFilterLodFrac,
+          g_scene.shadowCascades, g_scene.shadowSplitLambda, g_scene.shadowCascadeBlend, g_scene.shadowFadeFrac,
+          g_scene.shadowSlopeBias, g_scene.shadowMinCaster, g_scene.shadowStabilize ? 1 : 0 };
 }
 
 void GhostEngine_SetShadowTuning(const GhostShadowTuning* in)
@@ -2846,8 +2850,17 @@ void GhostEngine_SetShadowTuning(const GhostShadowTuning* in)
     g_scene.shadowDistance = (d > 0.0f && d < 2.0f) ? 2.0f : d;        // 0 = whole scene, otherwise at least 2
     g_scene.shadowFilterLod = (in->filterLod != 0);
     g_scene.shadowFilterLodFrac = cf(in->filterLodFrac, 0.05f, 1.0f);
+    g_scene.shadowCascades = in->cascades < 1 ? 1 : (in->cascades > 4 ? 4 : in->cascades);
+    g_scene.shadowSplitLambda = cf(in->splitLambda, 0.0f, 1.0f);
+    g_scene.shadowCascadeBlend = cf(in->cascadeBlend, 0.0f, 0.5f);
+    g_scene.shadowFadeFrac = cf(in->fadeFrac, 0.0f, 0.8f);
+    g_scene.shadowSlopeBias = cf(in->slopeBias, 0.0f, 8.0f);
+    g_scene.shadowMinCaster = cf(in->minCaster, 0.0f, 20.0f);
+    g_scene.shadowStabilize = (in->stabilize != 0);
 }
 
+void GhostEngine_SetShadowDebug(int on) { g_shadowDebug = on ? 1 : 0; }
+int  GhostEngine_GetShadowDebug() { return g_shadowDebug; }
 
 int GhostEngine_GetTileMap(int id, GhostTileMapInfo* out)
 {
@@ -4224,7 +4237,7 @@ void GhostEngine_GetWorldStats(GhostWorldStatsInfo* out)
     if (!out) return;
     const GhostWorldStats& s = g_wstats;
     *out = { s.cells, s.resident, (int)GHOST_MAX_TILEMAPS, s.starved, s.loadsLast, s.cellsDrawn, s.bandsDrawn, s.bandsCulled, s.trisDrawn, s.objectsCulled, s.lastLoadMs,
-             s.objectsOccluded, s.objectsDistCulled, s.renderScale };
+          s.objectsOccluded, s.objectsDistCulled, s.renderScale, s.shadowSlices, s.shadowDraws, s.shadowLightsOff };
 }
 
 int GhostEngine_GetObjectDrawDistance(int id, float* dist)

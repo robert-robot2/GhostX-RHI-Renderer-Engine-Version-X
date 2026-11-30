@@ -345,6 +345,14 @@ bool GhostScene_Save(const GhostScene& s, const std::string& root, const std::st
             { "filter", s.shadowFilter },{ "softness", s.shadowSoftness },{ "bias", s.shadowBias },
           { "normalBias", s.shadowNormalBias },{ "distance", s.shadowDistance },
 { "filterLod", s.shadowFilterLod },{ "filterLodFrac", s.shadowFilterLodFrac } };
+        j["shadows"]["cascades"] = s.shadowCascades;
+        j["shadows"]["splitLambda"] = s.shadowSplitLambda;
+        j["shadows"]["cascadeBlend"] = s.shadowCascadeBlend;
+        j["shadows"]["fadeFrac"] = s.shadowFadeFrac;
+        j["shadows"]["slopeBias"] = s.shadowSlopeBias;
+        j["shadows"]["minCaster"] = s.shadowMinCaster;
+        j["shadows"]["stabilize"] = s.shadowStabilize;
+
         j["audio"] = json{ { "music", s.music },{ "ambience", s.ambience } };
         j["post"] = json{ { "toneMode", s.post.toneMode },{ "exposure", s.post.exposureEV },{ "whitePoint", s.post.whitePoint },
          { "bloom", json{ { "enabled", s.post.bloomEnabled },{ "threshold", s.post.bloomThreshold },{ "knee", s.post.bloomKnee },
@@ -548,6 +556,9 @@ bool GhostScene_Save(const GhostScene& s, const std::string& root, const std::st
             jl["spinPitch"] = l.spinPitch;
             jl["volumetric"] = l.volumetric;
             jl["celestial"] = l.celestial;
+            jl["shadowStrength"] = l.shadowStrength;
+            jl["shadowBias"] = l.shadowBias;
+            jl["shadowSoft"] = l.shadowSoft;
             json fl = json::array();
             for (int k = 0; k < GHOST_FLICKER_LAYERS; k++) fl.push_back(FlickerToJson(l.flicker[k], saved));
             jl["flicker"] = fl;
@@ -800,6 +811,9 @@ bool GhostScene_Load(GhostScene& s, const std::string& root, const std::string& 
         s.shadowStrength = 1.0f;
         s.shadowRes = 1024; s.shadowFilter = 2; s.shadowSoftness = 1.0f; s.shadowBias = 1.0f; s.shadowNormalBias = 1.0f; s.shadowDistance = 30.0f;
         s.shadowFilterLod = false; s.shadowFilterLodFrac = 0.45f;
+        s.shadowCascades = 1; s.shadowSplitLambda = 0.7f; s.shadowCascadeBlend = 0.1f; s.shadowFadeFrac = 0.0f;
+        s.shadowSlopeBias = 0.0f; s.shadowMinCaster = 0.0f; s.shadowStabilize = true;
+
 
         if (j.contains("shadows") && j["shadows"].is_object())
         {
@@ -815,6 +829,13 @@ bool GhostScene_Load(GhostScene& s, const std::string& root, const std::string& 
             s.shadowDistance = cf(j["shadows"].value("distance", 30.0f), 0.0f, 1000.0f);
             s.shadowFilterLod = j["shadows"].value("filterLod", false);
             s.shadowFilterLodFrac = cf(j["shadows"].value("filterLodFrac", 0.45f), 0.05f, 1.0f);
+            s.shadowCascades = Clampi(j["shadows"].value("cascades", 1), 1, 4);
+            s.shadowSplitLambda = cf(j["shadows"].value("splitLambda", 0.7f), 0.0f, 1.0f);
+            s.shadowCascadeBlend = cf(j["shadows"].value("cascadeBlend", 0.1f), 0.0f, 0.5f);
+            s.shadowFadeFrac = cf(j["shadows"].value("fadeFrac", 0.0f), 0.0f, 0.8f);
+            s.shadowSlopeBias = cf(j["shadows"].value("slopeBias", 0.0f), 0.0f, 8.0f);
+            s.shadowMinCaster = cf(j["shadows"].value("minCaster", 0.0f), 0.0f, 20.0f);
+            s.shadowStabilize = j["shadows"].value("stabilize", true);
         }
 
         s.music.clear(); s.ambience.clear();
@@ -1174,6 +1195,12 @@ bool GhostScene_Load(GhostScene& s, const std::string& root, const std::string& 
                 l.volumetric = jl.value("volumetric", 1.0f);
                 l.volumetric = l.volumetric != l.volumetric ? 1.0f : (l.volumetric < 0.0f ? 0.0f : (l.volumetric > 5.0f ? 5.0f : l.volumetric));
                 l.celestial = (l.type == GhostLightType::Directional) ? Clampi(jl.value("celestial", 0), 0, 2) : 0;
+                {
+                    auto cr = [](float v, float lo, float hi) { return v != v ? lo : (v < lo ? lo : (v > hi ? hi : v)); };
+                    l.shadowStrength = cr(jl.value("shadowStrength", 1.0f), 0.0f, 1.0f);
+                    l.shadowBias = cr(jl.value("shadowBias", 1.0f), 0.0f, 8.0f);
+                    l.shadowSoft = cr(jl.value("shadowSoft", 1.0f), 0.25f, 4.0f);
+                }
                 if (jl.contains("flicker") && jl["flicker"].is_array())
                     for (int k = 0; k < GHOST_FLICKER_LAYERS && k < (int)jl["flicker"].size(); k++)
                         if (jl["flicker"][k].is_object()) FlickerFromJson(jl["flicker"][k], l.flicker[k], mapTex);
@@ -1418,6 +1445,7 @@ unsigned int GhostScene_Hash(const GhostScene& s)
     I(s.activeCameraId);
     I(s.gameStartCameraId);
     I(s.shadowsEnabled ? 1 : 0); F(s.shadowStrength); I(s.shadowRes); I(s.shadowFilter); F(s.shadowSoftness); F(s.shadowBias); F(s.shadowNormalBias); F(s.shadowDistance); I(s.shadowFilterLod ? 1 : 0); F(s.shadowFilterLodFrac);
+    I(s.shadowCascades); F(s.shadowSplitLambda); F(s.shadowCascadeBlend); F(s.shadowFadeFrac); F(s.shadowSlopeBias); F(s.shadowMinCaster); I(s.shadowStabilize ? 1 : 0);
     S(s.music); S(s.ambience);
     F(s.ambientColor[0]); F(s.ambientColor[1]); F(s.ambientColor[2]); F(s.ambientIntensity);
     I(s.post.toneMode); F(s.post.exposureEV); F(s.post.whitePoint);
@@ -1485,7 +1513,7 @@ unsigned int GhostScene_Hash(const GhostScene& s)
         F(l.color[0]); F(l.color[1]); F(l.color[2]);
         F(l.intensity); F(l.range); F(l.width); F(l.height);
         I(l.castShadows ? 1 : 0);
-        F(l.innerDeg); F(l.outerDeg); I(l.shadowObjects ? 1 : 0); I(l.shadowLandscape ? 1 : 0); F(l.spinYaw); F(l.spinPitch); F(l.volumetric);
+        F(l.innerDeg); F(l.outerDeg); I(l.shadowObjects ? 1 : 0); I(l.shadowLandscape ? 1 : 0); F(l.spinYaw); F(l.spinPitch); F(l.volumetric); F(l.shadowStrength); F(l.shadowBias); F(l.shadowSoft);
         for (int k = 0; k < GHOST_FLICKER_LAYERS; k++)
         {
             const GhostFlickerLayer& f = l.flicker[k];

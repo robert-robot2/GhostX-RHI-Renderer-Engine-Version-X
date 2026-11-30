@@ -61,12 +61,16 @@ constexpr unsigned int GHOST_SHADOW_SLICES = 16;       // a directional light us
 struct GhostGPULight                // matches struct Light in GhostPS.hlsl
 {
     float posRange[4];              // xyz position, w range
-    float dirType[4];               // xyz direction (travel dir / facing), w type: 0 dir, 1 point, 2 rect
+    float dirType[4];               // xyz direction (travel dir / facing), w type: 0 dir, 1 point, 2 rect, 3 spot
     float colorIntensity[4];        // rgb color, w intensity
     float rectRight[4];             // xyz right axis, w half-width
     float rectUp[4];                // xyz up axis, w half-height
     float shadow[4];                // x first map slice (-1 = no shadow), y far, z texel size, w god rays strength (0 = none)
-};                                  // 96 bytes
+    float casc0[4];                 // directional: x cascade count (0 / 1 = a single map), y blend width, z distance fade fraction, w shadow distance
+    float casc1[4];                 // world size of one shadow texel, per cascade
+    float casc2[4];                 // depth range (far) of each cascade's map
+    float lshadow[4];               // x shadow strength, y bias multiplier, z softness multiplier
+};                                  // 160 bytes                                // 96 bytes
 
 struct GhostGPUProbe                // matches struct Probe in GhostPS.hlsl (96 bytes)
 {

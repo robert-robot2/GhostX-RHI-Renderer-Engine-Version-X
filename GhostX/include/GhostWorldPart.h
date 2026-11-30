@@ -52,6 +52,7 @@ struct GhostWorldStats
     float lastLoadMs = 0.0f;
     int objectsOccluded = 0, objectsDistCulled = 0;
     float renderScale = 1.0f;
+    int shadowSlices = 0, shadowDraws = 0, shadowLightsOff = 0;
 };
 
 inline float GhostW_Cf(float v, float lo, float hi) { return v != v ? lo : (v < lo ? lo : (v > hi ? hi : v)); }

@@ -648,6 +648,9 @@ struct GhostLight
     GhostLight() { flicker[0].baseInfluence = 1.0f; flicker[0].brightness = 0.0f; }   // layer 1 = flicker the main light
     int            celestial = 0;                        // Directional only: 0 manual, 1 follows the Sky Sphere sun, 2 follows its moon
     float          celestialFade = 1.0f;                 // runtime only (not saved): brightness weight from the sky's time of day
+    float          shadowStrength = 1.0f;                // this light's shadows: 0 = none, 1 = full
+    float          shadowBias = 1.0f;                    // multiplies the scene's depth + normal bias for this light
+    float          shadowSoft = 1.0f;                    // multiplies the scene's filter softness for this light
 };
 struct GhostCamera
 {
@@ -1202,6 +1205,13 @@ struct GhostScene
     float        shadowDistance = 30.0f;  // directional light: how far from the camera shadows reach (0 = whole scene)
     bool         shadowFilterLod = false;   // soft filtering near the camera, one cheap tap far away
     float        shadowFilterLodFrac = 0.45f; // where the cheap zone starts, as a fraction of shadowDistance
+    int          shadowCascades = 1;          // directional lights: 1 = one map (the old way), 2..4 = cascaded
+    float        shadowSplitLambda = 0.7f;    // 0 = even splits, 1 = logarithmic (more detail near the camera)
+    float        shadowCascadeBlend = 0.1f;   // width of the blend between cascades (fraction of a map)
+    float        shadowFadeFrac = 0.0f;       // last fraction of Shadow Distance that fades out (0 = hard cut)
+    float        shadowSlopeBias = 0.0f;      // extra bias on surfaces facing away from the light
+    float        shadowMinCaster = 0.0f;      // objects smaller than this (m) don't cast shadows
+    bool         shadowStabilize = true;      // snap shadow maps to texels (no shimmer when the camera moves)
     std::string  music, ambience;       // names from Content/Audio/Sounds.ghostaudio, "" = none
     unsigned int version = 0;         // bumps on any structural change
 };

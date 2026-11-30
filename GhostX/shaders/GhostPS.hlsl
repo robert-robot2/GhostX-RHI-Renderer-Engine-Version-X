@@ -26,11 +26,15 @@ struct Probe
 struct Light
 {
     float4 posRange;        // xyz position, w range
-    float4 dirType;         // xyz direction, w type (0 dir, 1 point, 2 rect)
+    float4 dirType;         // xyz direction, w type (0 dir, 1 point, 2 rect, 3 spot)
     float4 colorIntensity;  // rgb color, w intensity
     float4 rectRight;       // xyz right axis, w half-width
     float4 rectUp;          // xyz up axis, w half-height
-    float4 shadow;         // x first map slice (-1 = none), y far, z texel size, w god rays strength.
+    float4 shadow;          // x first map slice (-1 = none), y far, z texel size, w god rays strength
+    float4 casc0;           // directional: x cascade count (0 / 1 = one map), y blend width, z distance fade fraction, w shadow distance
+    float4 casc1;           // world size of one shadow texel, per cascade
+    float4 casc2;           // depth range of each cascade's map
+    float4 lshadow;         // x strength, y bias multiplier, z softness multiplier
 };
 
 cbuffer SceneBuffer : register(b1)
@@ -42,7 +46,7 @@ cbuffer SceneBuffer : register(b1)
     float4 shadowTune;      // x filter mode, y softness (texels), z depth bias scale, w normal bias scale
     Light  lights[MAX_LIGHTS];
     row_major float4x4 shadowVP[MAX_LIGHTS];
-    float4 flickGlobal;               // x = time (s)
+    float4 flickGlobal; // x = time (s), y = cascade debug. shadowGlobal.w
     float4 flick[MAX_LIGHTS * 6];     // per light, 2 layers x 3 float4: colour+intensity / texture id, speed, tiling, amount / diffuse, specular, roughness, metallic
     float4 probeInfo;       // x = probe count
     Probe  probes[MAX_PROBES];
@@ -339,54 +343,13 @@ float ShadowTapBilinear(float2 uv, float slice, float refDepth)
     return gShadowMap.SampleCmpLevelZero(sShadowCmp, float3(uv, slice), refDepth);
 }
 
-// 0 = fully shadowed, 1 = lit
-float ShadowFactor(Light L, float3 worldPos, float3 N, int type, float2 pixelPos, float viewDist)
+// ---- Shadow filtering: one place for every light type ----
+float ShadowFilter(float2 uv, float slice, float refDepth, float soft, bool cheap, float2 pixelPos)
 {
-    const int    mode = (int)(shadowTune.x + 0.5f);
-    const float  soft = (mode == 0) ? 1.0f : max(shadowTune.y, 0.05f);
-    const float  farW = max(L.shadow.y, 1e-3f);
-    const float3 rel = worldPos - L.posRange.xyz;
-    const float  dist = length(rel);
-    // a wider filter needs proportionally more bias, or the surface shadows itself
-    const float  texel = ((type == 0) ? L.shadow.z : L.shadow.z * dist) * max(soft, 1.0f);
-    const float3 p = worldPos + N * (texel * 1.5f * shadowTune.w);       // normal offset
-    const float  bias = (texel * 2.0f * shadowTune.z) / farW;               // depth bias
-
-    float  slice = L.shadow.x;
-    float4 clip;
-    float  refDepth;
-
-    if (type == 0)                                           // directional: orthographic, depth = clip z
-    {
-        clip = mul(shadowVP[(int)slice], float4(p, 1.0f));
-        refDepth = min(clip.z, 1.0f) - bias;
-    }
-    else if (type == 3)                                      // spot: one perspective map, depth = distance / far
-    {
-        clip = mul(shadowVP[(int)slice], float4(p, 1.0f));
-        refDepth = length(p - L.posRange.xyz) / farW - bias;
-    }
-    else                                                     // point / rect: pick the cube face, depth = distance / far
-    {
-        float3 a = abs(rel);
-        int face = (a.x >= a.y && a.x >= a.z) ? (rel.x > 0.0f ? 0 : 1)
-            : ((a.y >= a.z) ? (rel.y > 0.0f ? 2 : 3) : (rel.z > 0.0f ? 4 : 5));
-        slice += face;
-        clip = mul(shadowVP[(int)slice], float4(p, 1.0f));
-        refDepth = length(p - L.posRange.xyz) / farW - bias;
-    }
-
-    if (clip.w <= 1e-4f) return 1.0f;
-    float2 uv = float2(clip.x / clip.w * 0.5f + 0.5f, 0.5f - clip.y / clip.w * 0.5f);
-    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return 1.0f;      // outside the map: lit
-
-    // far pixels get one hardware-PCF tap (distance comes from the engine in shadowGlobal.z, 0 = off)
-    const bool farLod = shadowGlobal.z > 0.0f && viewDist > shadowGlobal.z;
-    if (mode == 0 || farLod)
-        return ShadowTapBilinear(uv, slice, refDepth);
+    const int mode = (int)(shadowTune.x + 0.5f);
+    if (mode == 0 || cheap) return ShadowTapBilinear(uv, slice, refDepth);
 
     const float step = soft / shadowGlobal.y;                // filter radius unit: texels -> uv
-
     float lit = 0.0f;
     if (mode == 1)                                           // classic 3x3, point taps
     {
@@ -414,6 +377,115 @@ float ShadowFactor(Light L, float3 worldPos, float3 N, int type, float2 pixelPos
         lit += ShadowTap(uv + o, slice, refDepth);
     }
     return lit / 16.0f;
+}
+
+static float3 gCascTint = float3(0.0f, 0.0f, 0.0f);          // Show Cascades (debug)
+static float  gCascW = 0.0f;
+float3 CascColor(int c)
+{
+    return c == 0 ? float3(1.0f, 0.2f, 0.2f) : (c == 1 ? float3(0.2f, 1.0f, 0.2f) : (c == 2 ? float3(0.3f, 0.4f, 1.0f) : float3(1.0f, 1.0f, 0.2f)));
+}
+
+// Directional cascade c: projects the pixel into that cascade's map. false = outside this map (or too close to its border for the filter).
+// edge = distance to the nearest border in uv (after the filter margin), used to blend into the next cascade.
+bool CascadeProject(Light L, int c, float3 worldPos, float3 N, float soft, float3 ldir, out float2 uv, out float refDepth, out float edge)
+{
+    const float biasK = shadowTune.z * L.lshadow.y;
+    const float nrmK = shadowTune.w * L.lshadow.y;
+    const float texel = L.casc1[c] * max(soft, 1.0f);
+    const float farW = max(L.casc2[c], 1e-3f);
+    const float nol = saturate(dot(N, ldir));
+    const float slope = min(sqrt(max(1.0f - nol * nol, 0.0f)) / max(nol, 0.1f), 8.0f);
+    const float3 p = worldPos + N * (texel * 1.5f * nrmK);
+    const float4 clip = mul(shadowVP[(int)(L.shadow.x + 0.5f) + c], float4(p, 1.0f));
+    uv = float2(clip.x * 0.5f + 0.5f, 0.5f - clip.y * 0.5f);                                  // orthographic: w = 1
+    refDepth = min(clip.z, 1.0f) - texel * (2.0f * biasK + shadowGlobal.w * slope) / farW;
+    const float m = (soft * 2.5f + 1.0f) / shadowGlobal.y;
+    edge = min(min(uv.x, 1.0f - uv.x), min(uv.y, 1.0f - uv.y)) - m;
+    return edge > 0.0f && clip.z >= 0.0f && clip.z <= 1.0f;
+}
+
+// 0 = fully shadowed, 1 = lit. Normal-offset plus depth + slope bias, then the chosen filter.
+float ShadowFactorRaw(Light L, float3 worldPos, float3 N, int type, float2 pixelPos, float viewDist)
+{
+    const int    mode = (int)(shadowTune.x + 0.5f);
+    const float  soft = (mode == 0) ? 1.0f : max(shadowTune.y * L.lshadow.z, 0.05f);
+    const bool   farLod = shadowGlobal.z > 0.0f && viewDist > shadowGlobal.z;
+    const float3 rel = worldPos - L.posRange.xyz;
+    const float3 ldir = (type == 0) ? -normalize(L.dirType.xyz) : -rel / max(length(rel), 1e-4f);   // toward the light
+
+    const int cc = (int)(L.casc0.x + 0.5f);
+    if (type == 0 && cc > 1)                                 // cascaded: the first map that contains the pixel wins
+    {
+        [loop] for (int c = 0; c < 4; c++)
+        {
+            if (c >= cc) break;
+            float2 uvc; float rdc, edge;
+            if (!CascadeProject(L, c, worldPos, N, soft, ldir, uvc, rdc, edge)) continue;
+            float lit = ShadowFilter(uvc, L.shadow.x + (float)c, rdc, soft, farLod, pixelPos);
+            gCascW = 1.0f;
+            gCascTint = CascColor(c);
+            const float bw = max(L.casc0.y, 0.001f);
+            if (edge < bw && c + 1 < cc)                     // near this map's border: blend into the next (coarser) one
+            {
+                float2 uvn; float rdn, en;
+                if (CascadeProject(L, c + 1, worldPos, N, soft, ldir, uvn, rdn, en))
+                {
+                    const float litN = ShadowFilter(uvn, L.shadow.x + (float)(c + 1), rdn, soft, farLod, pixelPos);
+                    lit = lerp(litN, lit, saturate(edge / bw));
+                }
+            }
+            return lit;
+        }
+        return 1.0f;                                         // outside every cascade: lit
+    }
+
+    const float  farW = max(L.shadow.y, 1e-3f);
+    const float  dist = length(rel);
+    // a wider filter needs proportionally more bias, or the surface shadows itself
+    const float  texel = ((type == 0) ? L.shadow.z : L.shadow.z * dist) * max(soft, 1.0f);
+    const float  nol = saturate(dot(N, ldir));
+    const float  slope = min(sqrt(max(1.0f - nol * nol, 0.0f)) / max(nol, 0.1f), 8.0f);
+    const float3 p = worldPos + N * (texel * 1.5f * shadowTune.w * L.lshadow.y);                                   // normal offset
+    const float  bias = (texel * (2.0f * shadowTune.z * L.lshadow.y + shadowGlobal.w * slope)) / farW;           // depth + slope bias
+
+    float  slice = L.shadow.x;
+    float4 clip;
+    float  refDepth;
+
+    if (type == 0)                                           // directional, one map: orthographic, depth = clip z
+    {
+        clip = mul(shadowVP[(int)slice], float4(p, 1.0f));
+        refDepth = min(clip.z, 1.0f) - bias;
+    }
+    else if (type == 3)                                      // spot: one perspective map, depth = distance / far
+    {
+        clip = mul(shadowVP[(int)slice], float4(p, 1.0f));
+        refDepth = length(p - L.posRange.xyz) / farW - bias;
+    }
+    else                                                     // point / rect: pick the cube face, depth = distance / far
+    {
+        float3 a = abs(rel);
+        int face = (a.x >= a.y && a.x >= a.z) ? (rel.x > 0.0f ? 0 : 1)
+            : ((a.y >= a.z) ? (rel.y > 0.0f ? 2 : 3) : (rel.z > 0.0f ? 4 : 5));
+        slice += face;
+        clip = mul(shadowVP[(int)slice], float4(p, 1.0f));
+        refDepth = length(p - L.posRange.xyz) / farW - bias;
+    }
+
+    if (clip.w <= 1e-4f) return 1.0f;
+    float2 uv = float2(clip.x / clip.w * 0.5f + 0.5f, 0.5f - clip.y / clip.w * 0.5f);
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return 1.0f;      // outside the map: lit
+    return ShadowFilter(uv, slice, refDepth, soft, farLod, pixelPos);
+}
+
+// What PSMain calls: per-light strength, and the distance fade of directional shadows
+float ShadowFactor(Light L, float3 worldPos, float3 N, int type, float2 pixelPos, float viewDist)
+{
+    float lit = ShadowFactorRaw(L, worldPos, N, type, pixelPos, viewDist);
+    if (type == 0 && L.casc0.z > 0.0f && L.casc0.w > 0.0f)
+        lit = lerp(1.0f, lit, saturate((L.casc0.w - viewDist) / max(L.casc0.w * L.casc0.z, 0.01f)));
+    return lerp(1.0f, lit, saturate(L.lshadow.x));
 }
 
 // ---- Subsurface: thickness (world units) from the shadow map ----
@@ -900,7 +972,7 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
         color = diff + specSum + ambSpec + emissive;
     }
 
-
+    if (flickGlobal.y > 0.5f && gCascW > 0.5f) color = lerp(color, gCascTint, 0.35f);      // Show Cascades
     if (objPad.x > 1.5f) color += float3(0.25f, 0.12f, 0.0f);
     // HDR: keep values above 1.0 (the tone-map pass decides what to do with them). The cap only guards against INF in the float target.
     return float4(pow(clamp(color, 0.0f, 1000.0f), 1.0f / 2.2f) * splatW, outA);

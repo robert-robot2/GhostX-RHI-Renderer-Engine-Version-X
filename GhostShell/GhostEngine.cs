@@ -27,6 +27,7 @@ namespace GhostShell
         public float spinYaw, spinPitch;
         public float volumetric;
         public int celestial;
+        public float shadowStrength, shadowBias, shadowSoft;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -173,6 +174,9 @@ namespace GhostShell
         public float softness, bias, normalBias, distance;
         public int filterLod;
         public float filterLodFrac;
+        public int cascades;
+        public float splitLambda, cascadeBlend, fadeFrac, slopeBias, minCaster;
+        public int stabilize;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -359,6 +363,7 @@ namespace GhostShell
         public float lastLoadMs;
         public int objectsOccluded, objectsDistCulled;
         public float renderScale;
+        public int shadowSlices, shadowDraws, shadowLightsOff;
     }
     internal static class GhostEngine
     {
@@ -871,6 +876,9 @@ namespace GhostShell
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetObjectDrawDistance(int id, out float dist);
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_SetObjectDrawDistance(int id, float dist);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_SetShadowDebug(int on);
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetShadowDebug();
 
 
     }

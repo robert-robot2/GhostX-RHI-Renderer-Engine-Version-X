@@ -1434,6 +1434,12 @@ namespace GhostShell
         protected override string[] Items => Names;
     }
 
+    internal sealed class ShadowPresetConverter : FixedListConverter
+    {
+        public static readonly string[] Names = { "(choose)", "Low (fast)", "Medium", "High (3 cascades)", "Ultra (4 cascades, ~1 GB)" };
+        protected override string[] Items => Names;
+    }
+
     // One flicker layer of a Point light
     [TypeConverter(typeof(ExpandableObjectConverter))]
     internal sealed class FlickerEdit
@@ -1555,6 +1561,12 @@ namespace GhostShell
             get => GhostEngine.GhostEngine_GetLightShadows(Id) > 0;
             set => GhostEngine.GhostEngine_SetLightShadows(Id, value ? 1 : 0);
         }
+        [Category("Shadows"), DisplayName("Shadow Strength (0-1, this light)")]
+        public float ShadowStrength { get => Get().shadowStrength; set { var i = Get(); i.shadowStrength = value; Set(i); } }
+        [Category("Shadows"), DisplayName("Shadow Bias (x, 0-8: raise for acne, lower for floating shadows)")]
+        public float ShadowBias { get => Get().shadowBias; set { var i = Get(); i.shadowBias = value; Set(i); } }
+        [Category("Shadows"), DisplayName("Shadow Softness (x, 0.25-4)")]
+        public float ShadowSoft { get => Get().shadowSoft; set { var i = Get(); i.shadowSoft = value; Set(i); } }
 
         [Category("Volumetric Lighting"), DisplayName("God Rays Strength (0-5, needs Scene Settings)")]
         public float Volumetric { get => Get().volumetric; set { var i = Get(); i.volumetric = value; Set(i); } }
@@ -1703,6 +1715,9 @@ namespace GhostShell
         protected override string[] Items => Names;
     }
 
+
+
+
     internal class AmbientProxy
     {
         [Category("Ambient"), DisplayName("Color")]
@@ -1809,6 +1824,62 @@ namespace GhostShell
             get => GetTune().filterLodFrac;
             set { var t = GetTune(); t.filterLodFrac = value; SetTune(t); }
         }
+
+        [Category("Shadows"), DisplayName("Shadow Preset (sets the values around this)")]
+        [TypeConverter(typeof(ShadowPresetConverter))]
+        public string ShadowPreset
+        {
+            get => ShadowPresetConverter.Names[0];
+            set
+            {
+                int i = Array.IndexOf(ShadowPresetConverter.Names, value);
+                if (i <= 0) return;
+                //                      Low   Medium  High   Ultra
+                int[] res = { 512, 1024, 2048, 4096 };
+                int[] filter = { 1, 2, 2, 3 };
+                float[] dist = { 20, 30, 60, 100 };
+                int[] casc = { 1, 1, 3, 4 };
+                float[] lambda = { 0.7f, 0.7f, 0.7f, 0.75f };
+                float[] blend = { 0.1f, 0.1f, 0.1f, 0.12f };
+                float[] fade = { 0.2f, 0.15f, 0.15f, 0.15f };
+                float[] slope = { 0f, 0.5f, 0.75f, 1.0f };
+                int k = i - 1;
+                var t = GetTune();
+                t.filter = filter[k]; t.distance = dist[k]; t.cascades = casc[k]; t.splitLambda = lambda[k];
+                t.cascadeBlend = blend[k]; t.fadeFrac = fade[k]; t.slopeBias = slope[k]; t.filterLod = k == 3 ? 0 : 1; t.stabilize = 1;
+                GhostEngine.GhostEngine_SetShadowResolution(res[k]);
+                SetTune(t);
+            }
+        }
+
+        [Category("Shadows"), DisplayName("Cascades (directional lights, 1-4, 1 = single map)")]
+        public int ShadowCascades { get => GetTune().cascades; set { var t = GetTune(); t.cascades = value; SetTune(t); } }
+        [Category("Shadows"), DisplayName("Cascade Split (0 even, 1 = more detail near the camera)")]
+        public float ShadowSplitLambda { get => GetTune().splitLambda; set { var t = GetTune(); t.splitLambda = value; SetTune(t); } }
+        [Category("Shadows"), DisplayName("Cascade Blend (0-0.5)")]
+        public float ShadowCascadeBlend { get => GetTune().cascadeBlend; set { var t = GetTune(); t.cascadeBlend = value; SetTune(t); } }
+        [Category("Shadows"), DisplayName("Distance Fade (0-0.8, fraction of Shadow Distance)")]
+        public float ShadowFadeFrac { get => GetTune().fadeFrac; set { var t = GetTune(); t.fadeFrac = value; SetTune(t); } }
+        [Category("Shadows"), DisplayName("Slope Bias (0-8, for surfaces facing away from the light)")]
+        public float ShadowSlopeBias { get => GetTune().slopeBias; set { var t = GetTune(); t.slopeBias = value; SetTune(t); } }
+        [Category("Shadows"), DisplayName("Min Caster Size (m, smaller objects cast no shadow)")]
+        public float ShadowMinCaster { get => GetTune().minCaster; set { var t = GetTune(); t.minCaster = value; SetTune(t); } }
+        [Category("Shadows"), DisplayName("Stabilize (snap maps to texels, no shimmer)")]
+        public bool ShadowStabilize { get => GetTune().stabilize != 0; set { var t = GetTune(); t.stabilize = value ? 1 : 0; SetTune(t); } }
+        [Category("Shadows"), DisplayName("Show Cascades (debug tint)")]
+        public bool ShowCascades { get => GhostEngine.GhostEngine_GetShadowDebug() != 0; set => GhostEngine.GhostEngine_SetShadowDebug(value ? 1 : 0); }
+        [Category("Shadows"), DisplayName("Status"), ReadOnly(true)]
+        public string ShadowStatus
+        {
+            get
+            {
+                GhostEngine.GhostEngine_GetWorldStats(out var s);
+                string r = $"{s.shadowSlices}/16 shadow maps used, {s.shadowDraws} caster draws";
+                if (s.shadowLightsOff > 0) r += $"   |   {s.shadowLightsOff} light(s) have NO shadows (out of maps: lower Cascades)";
+                return r;
+            }
+        }
+
 
         [Category("Display (restart to apply)"), DisplayName("Color Mode")]
         [TypeConverter(typeof(ColorModeConverter))]
