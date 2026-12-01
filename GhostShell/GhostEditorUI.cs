@@ -1568,7 +1568,7 @@ namespace GhostShell
         [Category("Shadows"), DisplayName("Shadow Softness (x, 0.25-4)")]
         public float ShadowSoft { get => Get().shadowSoft; set { var i = Get(); i.shadowSoft = value; Set(i); } }
 
-        [Category("Volumetric Lighting"), DisplayName("God Rays Strength (0-5, needs Scene Settings)")]
+        [Category("Light Rays"), DisplayName("Ray Strength (0-5, scales Fog God Rays AND Light Shafts, 0 = this light makes neither)")]
         public float Volumetric { get => Get().volumetric; set { var i = Get(); i.volumetric = value; Set(i); } }
     }
 
@@ -2032,34 +2032,34 @@ namespace GhostShell
         [Category("Global Illumination (SSGI)"), DisplayName("Show GI Only (debug)")]
         public bool SsgiShowOnly { get => GetPost().ssgiShowOnly != 0; set { var p = GetPost(); p.ssgiShowOnly = value ? 1 : 0; SetPost(p); } }
 
-        [Category("Light Shafts"), DisplayName("Light Shafts Enabled (uses Directional lights with God Rays Strength > 0)")]
+        [Category("Light Shafts (screen-space)"), DisplayName("Light Shafts Enabled (Directional lights with Ray Strength > 0)")]
         public bool ShaftEnabled { get => GetPost().shaftEnabled != 0; set { var p = GetPost(); p.shaftEnabled = value ? 1 : 0; SetPost(p); } }
 
-        [Category("Light Shafts"), DisplayName("Intensity (0-10)")]
+        [Category("Light Shafts (screen-space)"), DisplayName("Intensity (0-10)")]
         public float ShaftIntensity { get => GetPost().shaftIntensity; set { var p = GetPost(); p.shaftIntensity = value; SetPost(p); } }
 
-        [Category("Light Shafts"), DisplayName("Threshold (brightness that emits, 0-20)")]
+        [Category("Light Shafts (screen-space)"), DisplayName("Threshold (brightness that emits, 0-20)")]
         public float ShaftThreshold { get => GetPost().shaftThreshold; set { var p = GetPost(); p.shaftThreshold = value; SetPost(p); } }
 
-        [Category("Light Shafts"), DisplayName("Max Brightness")]
+        [Category("Light Shafts (screen-space)"), DisplayName("Max Brightness")]
         public float ShaftMaxBright { get => GetPost().shaftMaxBright; set { var p = GetPost(); p.shaftMaxBright = value; SetPost(p); } }
 
-        [Category("Light Shafts"), DisplayName("Ray Length (0.1-1)")]
+        [Category("Light Shafts (screen-space)"), DisplayName("Ray Length (0.1-1)")]
         public float ShaftLength { get => GetPost().shaftLength; set { var p = GetPost(); p.shaftLength = value; SetPost(p); } }
 
-        [Category("Light Shafts"), DisplayName("Decay (0.85-1)")]
+        [Category("Light Shafts (screen-space)"), DisplayName("Decay (0.85-1)")]
         public float ShaftDecay { get => GetPost().shaftDecay; set { var p = GetPost(); p.shaftDecay = value; SetPost(p); } }
 
-        [Category("Light Shafts"), DisplayName("Use Depth Occlusion (trees block rays)")]
+        [Category("Light Shafts (screen-space)"), DisplayName("Use Depth Occlusion (trees block rays)")]
         public bool ShaftOcclusion { get => GetPost().shaftOcclusion != 0; set { var p = GetPost(); p.shaftOcclusion = value ? 1 : 0; SetPost(p); } }
 
-        [Category("Light Shafts"), DisplayName("Occluder Darkness (0 = blocks fully, 1 = none)")]
+        [Category("Light Shafts (screen-space)"), DisplayName("Occluder Darkness (0 = blocks fully, 1 = none)")]
         public float ShaftDarkness { get => GetPost().shaftDarkness; set { var p = GetPost(); p.shaftDarkness = value; SetPost(p); } }
 
-        [Category("Light Shafts"), DisplayName("Occlusion Depth Range (world units)")]
+        [Category("Light Shafts (screen-space)"), DisplayName("Occlusion Depth Range (world units)")]
         public float ShaftDepthRange { get => GetPost().shaftDepthRange; set { var p = GetPost(); p.shaftDepthRange = value; SetPost(p); } }
 
-        [Category("Light Shafts"), DisplayName("Quality (steps, 8-128)")]
+        [Category("Light Shafts (screen-space)"), DisplayName("Quality (steps, 8-128)")]
         public int ShaftSteps { get => GetPost().shaftSteps; set { var p = GetPost(); p.shaftSteps = value; SetPost(p); } }
 
         private static GhostFogInfo GetFog() { GhostEngine.GhostEngine_GetFogSettings(out var f); return f; }
@@ -2151,16 +2151,16 @@ namespace GhostShell
         [Category("Fog Noise"), DisplayName("Wind Z (units/s)")]
         public float FogScrollZ { get => GetFog().scrollZ; set { var f = GetFog(); f.scrollZ = value; SetFog(f); } }
 
-        [Category("Volumetric Lighting"), DisplayName("God Rays Enabled")]
+        [Category("Fog God Rays"), DisplayName("God Rays In Fog Enabled (needs Fog Enabled or a Fog Volume)")]
         public bool VolLight { get => GetFog().volLight != 0; set { var f = GetFog(); f.volLight = value ? 1 : 0; SetFog(f); } }
 
-        [Category("Volumetric Lighting"), DisplayName("Intensity (0-10)")]
+        [Category("Fog God Rays"), DisplayName("God Ray Intensity (0-10)")]
         public float VolIntensity { get => GetFog().volIntensity; set { var f = GetFog(); f.volIntensity = value; SetFog(f); } }
 
-        [Category("Volumetric Lighting"), DisplayName("Anisotropy (-0.9 to 0.95, forward = rays toward the light)")]
+        [Category("Fog God Rays"), DisplayName("Anisotropy (-0.9 to 0.95, forward = beams toward the light)")]
         public float VolAnisotropy { get => GetFog().anisotropy; set { var f = GetFog(); f.anisotropy = value; SetFog(f); } }
 
-        [Category("Volumetric Lighting"), DisplayName("Quality (steps, 8-64)")]
+        [Category("Fog God Rays"), DisplayName("Quality (steps, 8-64)")]
         public int VolSteps { get => GetFog().steps; set { var f = GetFog(); f.steps = value; SetFog(f); } }
 
         // ---- World / Landscape ----
@@ -2748,6 +2748,45 @@ namespace GhostShell
         private GhostViewportManager _vp = null!;
         public GhostEditorUI(Form form, Panel viewport) { _form = form; _viewport = viewport; }
 
+        // ---- PropertyGrid scroll preservation (uses the grid's internal scroll offset; does nothing if the framework changes) ----
+        private const System.Reflection.BindingFlags AnyBF =
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+
+        private object? GridViewObj()
+        {
+            try { return typeof(PropertyGrid).GetField("gridView", AnyBF)?.GetValue(_grid); }
+            catch { return null; }
+        }
+
+        private int GridScroll()
+        {
+            try
+            {
+                object? gv = GridViewObj();
+                object? r = gv?.GetType().InvokeMember("GetScrollOffset", AnyBF | System.Reflection.BindingFlags.InvokeMethod, null, gv, null);
+                return r is int i ? i : 0;
+            }
+            catch { return 0; }
+        }
+
+        private void GridScrollTo(int pos)
+        {
+            if (pos <= 0) return;
+            try
+            {
+                object? gv = GridViewObj();
+                gv?.GetType().InvokeMember("SetScrollOffset", AnyBF | System.Reflection.BindingFlags.InvokeMethod, null, gv, new object[] { pos });
+            }
+            catch { }
+        }
+
+        private void RefreshGrid()
+        {
+            int pos = GridScroll();
+            _grid.Refresh();
+            GridScrollTo(pos);
+        }
+
         // -------------------------------------------------------
         public void Build()
         {
@@ -2831,9 +2870,9 @@ namespace GhostShell
                 CommandsForeColor = Fg,
             };
             // Re-read every row after an edit, so "Image Size" and "Color" follow a texture change
-            _grid.PropertyValueChanged += (s, e) => _grid.Refresh();
+            _grid.PropertyValueChanged += (s, e) => RefreshGrid();
 
-           
+
             _tree = new TreeView
             {
                 Dock = DockStyle.Fill,
@@ -3796,7 +3835,7 @@ namespace GhostShell
                     bool oneFace = (e.KeyState & 4) != 0 && face >= 0;          // Shift = only the face under the cursor
                     GhostEngine.GhostEngine_SetTargetFace(oneFace ? face : -1);
                     GhostTextures.Apply(id, oneFace ? face : -1, value);
-                    _grid.Refresh();
+                    RefreshGrid();
                 }
             }
             else
@@ -3816,7 +3855,7 @@ namespace GhostShell
                 return;
             }
             GhostTextures.Apply(sel, GhostEngine.GhostEngine_GetTargetFace(), tex);
-            _grid.Refresh();
+            RefreshGrid();
         }
         // -------------------------------------------------------
         //  Hierarchy / details sync
@@ -3832,8 +3871,9 @@ namespace GhostShell
             if (rebuilt || sel != _lastSel)
             {
                 SelectNode(sel);
-                ShowDetails(sel);
+                ShowDetails(sel, sel == _lastSel);
                 HighlightSlot(sel);
+
                 _lastSel = sel;
                 _lastSnap = Snapshot(sel);
                 return;
@@ -3846,11 +3886,11 @@ namespace GhostShell
                 _lastSnap = snap;
                 // Free <-> Orbit swaps which properties exist, so rebuild the grid instead of refreshing it
                 if (snap is GhostCameraInfo ci && _grid.SelectedObject is CameraProxy cp && cp.IsOrbit != (ci.mode == 1))
-                    ShowDetails(sel);
-                else if (BehaviorStale(_grid.SelectedObject))     // role changed: rebuild so Behavior lists the new role's properties
-                    ShowDetails(sel);
+                    ShowDetails(sel, true);
+                else if (BehaviorStale(_grid.SelectedObject))
+                    ShowDetails(sel, true);
                 else
-                    _grid.Refresh();
+                    RefreshGrid();
                 HighlightSlot(sel);
             }
         }
@@ -3947,8 +3987,9 @@ namespace GhostShell
             _syncing = false;
         }
 
-        private void ShowDetails(int id)
+        private void ShowDetails(int id, bool keepScroll = false)
         {
+            int pos = keepScroll ? GridScroll() : 0;
             object? proxy = null;
             if (id == 0)
             {
@@ -3995,6 +4036,7 @@ namespace GhostShell
 
             }
             _grid.SelectedObject = proxy;
+            if (keepScroll) GridScrollTo(pos);
         }
 
         private static object? Snapshot(int id)
