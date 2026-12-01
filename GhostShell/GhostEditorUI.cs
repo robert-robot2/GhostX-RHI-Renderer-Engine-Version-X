@@ -2245,6 +2245,33 @@ namespace GhostShell
         [Category("Game FX: Dynamic Resolution"), DisplayName("Max Render Scale (0.25-1)")]
         public float DynMax { get => GetWorld().dynMax; set { var w = GetWorld(); w.dynMax = value; SetWorld(w); } }
 
+        // ---- Camera Culling overrides ----
+        private static GhostCullInfo GetCull() { GhostEngine.GhostEngine_GetCullSettings(out var c); return c; }
+        private static void SetCull(GhostCullInfo c) => GhostEngine.GhostEngine_SetCullSettings(ref c);
+
+        [Category("Camera Culling (override)"), DisplayName("Override Enabled (off = engine defaults)")]
+        public bool CullOverride { get => GetCull().enabled != 0; set { var c = GetCull(); c.enabled = value ? 1 : 0; SetCull(c); } }
+
+        [Category("Camera Culling (override)"), DisplayName("Object Cull Size (x, 0.1-10, raise if objects pop out at angles)")]
+        public float CullRadiusScale { get => GetCull().radiusScale; set { var c = GetCull(); c.radiusScale = value; SetCull(c); } }
+
+        [Category("Camera Culling (override)"), DisplayName("Object Cull Padding (m, 0-1000)")]
+        public float CullRadiusPad { get => GetCull().radiusPad; set { var c = GetCull(); c.radiusPad = value; SetCull(c); } }
+
+        [Category("Camera Culling (override)"), DisplayName("Safe Radius (m, objects this close are never culled)")]
+        public float CullSafeRadius { get => GetCull().safeRadius; set { var c = GetCull(); c.safeRadius = value; SetCull(c); } }
+
+        [Category("Camera Culling (override)"), DisplayName("Min Screen Size (% of screen height, 0 = off)")]
+        public float CullMinScreen { get => GetCull().minScreenPct; set { var c = GetCull(); c.minScreenPct = value; SetCull(c); } }
+
+        [Category("Camera Culling (override)"), DisplayName("Show Culling Spheres (green = drawn, red = culled)")]
+        public bool CullShowSpheres { get => GetCull().showSpheres != 0; set { var c = GetCull(); c.showSpheres = value ? 1 : 0; SetCull(c); } }
+
+        [Category("Camera Culling (override)"), DisplayName("Status"), ReadOnly(true)]
+        public string CullStatus
+        {
+            get { GhostEngine.GhostEngine_GetWorldStats(out var s); return $"{s.objectsCulled} objects culled last frame (angle + size)"; }
+        }
 
         // ---- Quality (Phase 3, per machine) ----
         [Category("Quality (this machine)"), DisplayName("Anisotropic Filtering")]
@@ -2770,7 +2797,7 @@ namespace GhostShell
                 BackColor = Bg2,
                 ForeColor = Fg,
             };
-            _category.Items.AddRange(new object[] { "Lighting", "Primitives", "Sprites", "Cameras", "Mods", "Models", "Maps","Utilities", "Particle Systems" });
+            _category.Items.AddRange(new object[] { "Lighting", "Primitives", "Sprites", "Cameras", "Mods", "Models", "Maps","Utilities", "Particle Systems", "Foliage" });
             _category.SelectedIndexChanged += (s, e) => FillPalette();
             // add order matters for docking: Fill first, then Bottom, then Top
             _left.Controls.Add(_palette);
@@ -3548,7 +3575,7 @@ namespace GhostShell
             menu.DropDownItems.Add(folItem);
 
             menu.DropDownItems.Add(fxItem);
-            fsMenu.DropDownItems.AddRange(new ToolStripItem[] { fsUi, fsAnim, fsMix, fxItem });
+            fsMenu.DropDownItems.AddRange(new ToolStripItem[] { fsUi, fsAnim, fsMix });
             menu.DropDownItems.Add(fsMenu);
             menu.DropDownItems.Add(new ToolStripSeparator());
             var reset = new ToolStripMenuItem("Reset Layout");
@@ -3697,7 +3724,7 @@ namespace GhostShell
         {
             if (kind == "foliage")
             {
-                if (type == 0) System.Media.SystemSounds.Beep.Play();//OpenFoliagePanel();                          // added in Phase 3
+                if (type == 0) OpenFoliagePanel();
                 else if (GhostFoliageModel.AddFromSelection(type == 1 ? 0 : 1) == 0) System.Media.SystemSounds.Beep.Play();
                 return;
             }
@@ -3836,7 +3863,19 @@ namespace GhostShell
             OverlayFxProxy p => p.OutOfDate(),
             _ => false,
         };
-
+        // Volumes and particle systems both report kind 4, so ask the engine which one it is
+        private static Color EntityColor(int id, int kind)
+        {
+            switch (kind)
+            {
+                case 1: return Accent;      // light
+                case 2: return CamColor;    // camera
+                case 3: return ModColor;    // mod (Sky Sphere)
+                case 4:
+                    return GhostEngine.GhostEngine_GetVolume(id, out _) != 0 ? VolColor : FxColor;   // volume, else particle system
+                default: return Fg;         // objects
+            }
+        }
         private void RebuildTree()
         {
             _syncing = true;
@@ -3859,8 +3898,7 @@ namespace GhostShell
                 var node = new TreeNode(text)
                 {
                     Tag = buf[i].id,
-                    ForeColor = buf[i].kind == 1 ? Accent : (buf[i].kind == 2 ? CamColor : (buf[i].kind == 3 ? ModColor : (buf[i].kind == 4 ? VolColor : (buf[i].kind == 4 ? FxColor :  Fg)))),
-                   
+                    ForeColor = EntityColor(buf[i].id, buf[i].kind),
                 };
                 _tree.Nodes.Add(node);
                 _nodes[buf[i].id] = node;

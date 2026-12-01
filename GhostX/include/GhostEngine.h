@@ -278,6 +278,16 @@ struct GhostWorldStatsInfo
     int   shadowSlices, shadowDraws, shadowLightsOff;
 };
 
+struct GhostCullInfo
+{
+    int   enabled;            // 0 = engine defaults, 1 = use these values
+    float radiusScale;        // x every object's culling sphere
+    float radiusPad;          // metres added to the sphere
+    float safeRadius;         // closer than this: never culled
+    float minScreenPct;       // % of screen height below which an object is skipped (0 = off)
+    int   showSpheres;        // debug overlay
+};
+
 struct GhostFoliageLayerInfo
 {
     int   id, kind, meshId, enabled;
@@ -672,4 +682,8 @@ extern "C"
 
     GHOST_API void GhostEngine_SetShadowDebug(int on);      // tints each cascade a different colour
     GHOST_API int  GhostEngine_GetShadowDebug();
+
+    GHOST_API void GhostEngine_GetCullSettings(GhostCullInfo* out);
+    GHOST_API void GhostEngine_SetCullSettings(const GhostCullInfo* in);
+
 }

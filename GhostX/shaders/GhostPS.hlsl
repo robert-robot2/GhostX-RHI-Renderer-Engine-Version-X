@@ -109,7 +109,7 @@ cbuffer ObjectBuffer : register(b0)       // same layout as MVPBuffer in GhostVS
     float4 foliP[3];      // foliage: [1].w = normal-up blend (0 for everything else)
 };
 
-Texture2D gTex[256] : register(t0, space1);   // linear views, indexed by texture id
+Texture2D gTex[1024] : register(t0, space1);   // linear views, indexed by texture id
 
 struct PSInput
 {
@@ -1275,7 +1275,7 @@ float4 SkyPS(SkyPSInput input) : SV_TARGET
         if (sky[14].x < 50.0f)
         {
             float2 po = pr - float2(cos(sky[14].y), sin(sky[14].y)) * sky[14].x;
-            int    eid = min((int)(sky[14].w + 0.5f), 255);
+            int    eid = min((int)(sky[14].w + 0.5f), 1023);
             if (eid > 0)
             {
                 if (abs(po.x) <= 1.0f && abs(po.y) <= 1.0f)
@@ -1326,7 +1326,7 @@ float4 SkyPS(SkyPSInput input) : SV_TARGET
         float  r = length(pr);
         float  tm = sky[10].x * sky[10].y;                         // time x plasma speed
         float  turb = sky[10].z;
-        int    heatId = min((int)(sky[10].w + 0.5f), 255);
+        int    heatId = min((int)(sky[10].w + 0.5f), 1023);
         float  scatter = sky[11].x, density = sky[11].y, refr = sky[11].z, caus = sky[11].w;
         float  pScale = sky[14].x, cScale = sky[14].y, cTime = sky[10].x * sky[14].z, heatAmt = sky[14].w;
         float  heatTile = sky[15].x, sss = sky[15].y, edge = max(sky[15].z, 0.005f), limb = sky[15].w;

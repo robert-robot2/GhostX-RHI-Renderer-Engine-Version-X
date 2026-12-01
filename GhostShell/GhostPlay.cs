@@ -26,6 +26,7 @@ namespace GhostShell
                 int r = GhostEngine.GhostEngine_Play();
                 if (r == 0)
                 {
+                    GhostSplash.Finish();                       // NEW
                     MessageBox.Show(PlayMessage(), "Game module", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -172,6 +173,7 @@ namespace GhostShell
 
             if (error != null)
             {
+                GhostSplash.Finish();                       // NEW
                 MessageBox.Show(form, error, "GhostX Player", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 form.Close();
                 return false;
@@ -181,6 +183,7 @@ namespace GhostShell
             int r = GhostEngine.GhostEngine_Play();
             if (r == 0)
             {
+                GhostSplash.Finish();                       // NEW
                 MessageBox.Show(form, GhostPlay.PlayMessage(), "GhostX Player", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 form.Close();
                 return false;

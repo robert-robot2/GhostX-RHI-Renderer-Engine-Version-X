@@ -34,6 +34,8 @@ namespace GhostShell
         public GhostForm()
         {
             InitializeForm();
+            Rectangle wa = Screen.PrimaryScreen!.WorkingArea;
+            GhostSplash.Begin(new Rectangle(wa.Left + (wa.Width - Width) / 2, wa.Top + (wa.Height - Height) / 2, Width, Height));
             ApplyDarkMode();
             BuildUI();
             HookEngineEvents();
@@ -116,6 +118,7 @@ namespace GhostShell
 
                 ApplyDisplayMode(cur.displayMode);
                 if (GhostPlayer.IsPlayer && cur.displayMode == 0 && resChanged) FitWindowToResolution(cur.resW, cur.resH);
+                GhostSplash.Follow(Bounds);                    // NEW
                 GhostVideo.Save(cur);
             };
             t.Start();
@@ -257,7 +260,11 @@ namespace GhostShell
             _menuBuilder.OnOpenInVS += (s, e) => GhostProjectFlow.OpenInVisualStudio(this);
             _menuBuilder.OnPackageProject += (s, e) => GhostPackager.Show(this);
             _menuBuilder.OnSetSolution += (s, e) => GhostProjectFlow.PickSolution(this);
-            _menuBuilder.OnPlay += (s, e) => { GhostLoad.Run(this, "Starting game...", 0, () => GhostPlay.Play()); _renderPanel.Select(); };
+            _menuBuilder.OnPlay += (s, e) =>
+            {
+                GhostSplash.Run(this, "Starting game...", 0, () => GhostPlay.Play(), 0, 500);
+                _renderPanel.Select();
+            };
             _menuBuilder.OnPause += (s, e) => GhostPlay.TogglePause();
             _menuBuilder.OnStop += (s, e) => GhostPlay.Stop();
             _menuBuilder.OnPlayStandalone += (s, e) => GhostPlay.LaunchStandalone(this);
@@ -299,7 +306,7 @@ namespace GhostShell
 
 
             // Restore the saved layout once the form handle exists
-            Load += (s, e) => _editor.RestoreLayout();
+            Load += (s, e) => { GhostSplash.Step("Restoring layout"); _editor.RestoreLayout(); };
 
             // Key 4 / Delete: a message filter, so it works from floating panels too
             _keyFilter = new EditorKeyFilter(_editor);
@@ -336,8 +343,9 @@ namespace GhostShell
             {
                 if (!GhostPlayer.IsPlayer)
                     GhostEngine.GhostEngine_SetColorMode(GhostSettings.Data.ColorMode, GhostSettings.Data.ScenePrecise);
-                GhostEngine.GhostEngine_SetPaperWhite(GhostSettings.Data.PaperWhite);           
+                GhostEngine.GhostEngine_SetPaperWhite(GhostSettings.Data.PaperWhite);
 
+                GhostSplash.HookEngine();                                  // NEW: engine notes drive the bar from here
                 int result = GhostEngine.GhostEngine_Init(
                     _renderPanel.Handle,
                     (uint)_renderPanel.ClientSize.Width,
@@ -345,28 +353,31 @@ namespace GhostShell
 
                 if (result != 0)
                 {
-                    MessageBox.Show("GhostEngine failed to initialize.",
-                        "Fatal Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    GhostSplash.Finish();                                  // NEW: otherwise the top-most splash hides the message box
+                    MessageBox.Show("GhostEngine failed to initialize.", "Fatal Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     Close();
                     return;
                 }
                 _engineReady = true;
-              
 
+                GhostSplash.Step("Fonts");                                 // NEW
                 string fontPath = Path.Combine(AppContext.BaseDirectory, "Fonts", "Super Mario Bros. NES.ttf");
                 if (!File.Exists(fontPath))
-                    MessageBox.Show("Font not found at:\n" + fontPath);   // temporary, shows exactly where it's looking
+                {
+                    GhostSplash.Finish();                                  // NEW: same reason as above
+                    MessageBox.Show("Font not found at:\n" + fontPath);
+                }
 
                 if (!GhostFontAtlas.BakeFromFile(fontPath, 32f))
                     GhostFontAtlas.BakeDefault();
                 GhostFontAtlas.InstallProvider();
-                GhostPadDialog.ApplySaved();      // saved deadzone / rumble / pad slot (the standalone player runs this too)
-                GhostAudioMixer.ApplySaved();     // saved bus volumes and mutes (the standalone player needs them too)
-                GhostVideo.ApplyStartup();        // saved resolution / window mode (editor: per user, player: video.cfg next to the exe)
-                _viewBar?.ApplyStartup();                        // the overlay text needs the font, and the settings need the engine
-                GhostSceneFile.MarkClean();       // the starting scene counts as saved
-                if (GhostPlayer.IsPlayer && !GhostPlayer.Launch(this)) return;
-                // Drive the render loop from the message pump idle time
+                GhostPadDialog.ApplySaved();
+                GhostAudioMixer.ApplySaved();
+                GhostVideo.ApplyStartup();
+                _viewBar?.ApplyStartup();
+                GhostSceneFile.MarkClean();
+                GhostSplash.Step(GhostPlayer.IsPlayer ? "Loading game" : "Warming up");
+                if (GhostPlayer.IsPlayer && !GhostPlayer.Launch(this)) { GhostSplash.Finish(); return; }   // NEW: Finish on the early return
                 Application.Idle += OnIdle;
             };
 
@@ -412,15 +423,23 @@ namespace GhostShell
         // -------------------------------------------------------
         // Render loop
         // -------------------------------------------------------
+        private int _idleFrames;
+
         private void OnIdle(object sender, EventArgs e)
         {
-            // Drain all pending Windows messages first, then tick
             while (!Win32.PeekMessageExists())
             {
                 int hot = _ghostUI.Visible ? -1
-         : (_editor == null ? (_renderPanel.Focused ? 0 : -1) : _editor.HotViewport());
+                    : (_editor == null ? (_renderPanel.Focused ? 0 : -1) : _editor.HotViewport());
                 GhostEngine.GhostEngine_SetInputViewport(hot);
                 GhostEngine.GhostEngine_Tick();
+
+                if (_idleFrames < 4 && ++_idleFrames == 3)             // NEW
+                {
+                    GhostSplash.Finish();
+                    Activate();
+                    _renderPanel.Select();
+                }
             }
         }
 

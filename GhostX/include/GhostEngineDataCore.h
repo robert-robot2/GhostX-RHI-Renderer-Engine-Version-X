@@ -1885,7 +1885,7 @@ static int Api_GetObjectProps(int id, GhostObjectProps* out)
     strncpy_s(out->link, sizeof out->link, o->link.c_str(), _TRUNCATE);
     out->pathOffset[0] = o->pathOffset.x; out->pathOffset[1] = o->pathOffset.y; out->pathOffset[2] = o->pathOffset.z;
     out->moveSpeed = o->moveSpeed;  out->movePause = o->movePause;
-    out->pathMode = o->pathMode; out->timeOffset = o->timeOffset,   out->breakEffect = o->breakEffect;
+    out->pathMode = o->pathMode; out->timeOffset = o->timeOffset; out->breakEffect = o->breakEffect;
     out->contents = o->contents;    out->portalTrigger = o->portalTrigger;
     out->locked = o->locked ? 1 : 0;
     out->powerType = o->powerType; out->enemyPathMode = o->enemyPathMode; out->flying = o->flying; out->enemyDeathEffect = o->enemyDeathEffect; out->itemMoves = o->itemMoves; out->coinCount = o->coinCount;
@@ -3253,7 +3253,7 @@ static int RegisterModel(const GhostModelResult& r, const std::string& name, con
 
     if (GhostMesh_Count() >= GHOST_MAX_MESHES)
     {
-        err = "The mesh limit (64) has been reached. Restart the editor to clear models you no longer use."; return -1;
+        err = "The mesh limit (" + std::to_string(GHOST_MAX_MESHES) + ") has been reached. Restart the editor to clear models you no longer use."; return -1;
     }
 
     const int id = GhostMesh_Count();
@@ -3302,7 +3302,7 @@ int GhostEngine_ImportModel(const char* path, float scale, float fitSize, int up
 {
     if (!g_rhi || !g_pipeline || !path) { CopyMsg("The engine is not ready.", msg, msgSize); return -1; }
     if (g_playState != GhostPlayState::Editing) { CopyMsg("Stop playing before importing a model.", msg, msgSize); return -1; }
-    if (GhostMesh_Count() >= GHOST_MAX_MESHES) { CopyMsg("The mesh limit (64) has been reached.", msg, msgSize); return -1; }
+    if (GhostMesh_Count() >= GHOST_MAX_MESHES) { CopyMsg("The mesh limit (" + std::to_string(GHOST_MAX_MESHES) + ") has been reached.", msg, msgSize); return -1; }
 
     GhostModelOptions opt;
     opt.scale = (scale > 0.0001f && scale <= 10000.0f) ? scale : 1.0f;

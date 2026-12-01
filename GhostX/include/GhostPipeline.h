@@ -363,3 +363,4 @@ void GhostOverlayBegin(GhostPipeline* pipeline);               // once per viewp
 // mode 0 = depth tested, 1 = always on top. textureId 0 = plain colour, or the font atlas for text.
 void GhostDrawOverlay(IGhostRHI* rhi, GhostPipeline* pipeline, const std::vector<GhostOverlayVertex>& verts,
     int mode, int textureId);
+void GhostLoadNote(const char* kind, const char* name);   // defined in GhostEngine.cpp: tells the loader what is being loaded

@@ -57,7 +57,7 @@ namespace GhostShell
             msg = Msg(buf);
             if (r != 0)
             {
-                GhostLoad.Stage("Building texture thumbnails...");
+                GhostSplash.Stage("Building texture thumbnails...");
                 GhostAssets.SyncFromEngine();
                 CurrentPath = path;
             }
@@ -66,6 +66,7 @@ namespace GhostShell
 
         public static void ShowOpenResult(int r, string msg)
         {
+            if (r != 1) GhostSplash.Finish();           // NEW
             if (r == 0) MessageBox.Show(msg, "Could not open scene", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             else if (r == 2) MessageBox.Show(msg, "Scene opened with warnings", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
@@ -73,7 +74,7 @@ namespace GhostShell
         public static bool Open(string path)
         {
             int r = 0; string msg = "";
-            GhostLoad.Run(null, "Loading scene: " + Path.GetFileName(path), GhostLoad.CountScene(path), () =>
+            GhostSplash.Run(null, "Loading scene: " + Path.GetFileName(path), GhostLoad.CountScene(path), () =>
             {
                 r = OpenQuiet(path, out string m);
                 msg = m;

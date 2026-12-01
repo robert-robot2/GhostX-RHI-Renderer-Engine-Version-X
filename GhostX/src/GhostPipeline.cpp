@@ -5,6 +5,10 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <string>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+
 using Microsoft::WRL::ComPtr;
 
 // ============================================================
@@ -919,35 +923,71 @@ static UINT GhostShaderFlags()
 #endif
 }
 
-
-static GhostResult CompileShaderFromFile(const wchar_t* path,
-    const char* entry,
-    const char* target,
-    ID3DBlob** out)
+static void NoteShader(const wchar_t* path, const char* entry)
 {
-    ComPtr<ID3DBlob> err;
-    HRESULT hr = D3DCompileFromFile(
-        path, nullptr, nullptr, entry, target,
-        GhostShaderFlags(), 0, out, &err);
-    if (FAILED(hr))
-    {
-        if (err) OutputDebugStringA((char*)err->GetBufferPointer());
-        return GHOST_FAIL;
-    }
-    return GHOST_OK;
+    std::wstring w(path ? path : L"");
+    const size_t s = w.find_last_of(L"\\/");
+    if (s != std::wstring::npos) w = w.substr(s + 1);
+    char buf[200];
+    snprintf(buf, sizeof buf, "%ls : %s", w.c_str(), entry ? entry : "");
+    GhostLoadNote("Shader", buf);
 }
-// Same, but #include "..." works (relative to the file). Used by GhostFog.hlsl, which includes GhostPS.hlsl.
+
+static GhostResult CompileShaderCached(const wchar_t* path, const char* entry, const char* target,
+    ID3DInclude* include, ID3DBlob** out)
+{
+    namespace fs = std::filesystem;
+    static std::map<std::wstring, ComPtr<ID3DBlob>> memory;
+
+    const UINT flags = GhostShaderFlags();
+    const std::wstring wEntry(entry, entry + strlen(entry));
+    const std::wstring wTarget(target, target + strlen(target));
+    const fs::path src(path);
+    const std::wstring name = src.stem().wstring() + L"_" + wEntry + L"_" + wTarget + L"_" +
+        std::to_wstring(flags) + L".cso";
+
+    // 1. already loaded this run (MSAA switches land here)
+    auto hit = memory.find(name);
+    if (hit != memory.end()) return SUCCEEDED(hit->second.CopyTo(out)) ? GHOST_OK : GHOST_FAIL;
+
+    NoteShader(path, entry);
+
+    // 2. saved by an earlier run, and no .hlsl has changed since
+    std::error_code ec;
+    const fs::path dir = src.parent_path() / L"cache";
+    const fs::path cso = dir / name;
+    const auto built = fs::last_write_time(cso, ec);
+    bool fresh = !ec;
+    if (fresh)
+        for (const auto& f : fs::directory_iterator(src.parent_path(), ec))
+            if (f.path().extension() == L".hlsl" && f.last_write_time(ec) > built) { fresh = false; break; }
+
+    ComPtr<ID3DBlob> blob;
+    if (!fresh || FAILED(D3DReadFileToBlob(cso.c_str(), &blob)))
+    {
+        // 3. compile, then save
+        ComPtr<ID3DBlob> err;
+        blob.Reset();
+        if (FAILED(D3DCompileFromFile(path, nullptr, include, entry, target, flags, 0, &blob, &err)))
+        {
+            if (err) OutputDebugStringA((char*)err->GetBufferPointer());
+            return GHOST_FAIL;
+        }
+        fs::create_directories(dir, ec);
+        D3DWriteBlobToFile(blob.Get(), cso.c_str(), TRUE);   // if this fails, it compiles again next run
+    }
+    memory[name] = blob;
+    return SUCCEEDED(blob.CopyTo(out)) ? GHOST_OK : GHOST_FAIL;
+}
+
+static GhostResult CompileShaderFromFile(const wchar_t* path, const char* entry, const char* target, ID3DBlob** out)
+{
+    return CompileShaderCached(path, entry, target, nullptr, out);
+}
+
 static GhostResult CompileShaderFromFileInc(const wchar_t* path, const char* entry, const char* target, ID3DBlob** out)
 {
-    ComPtr<ID3DBlob> err;
-    HRESULT hr = D3DCompileFromFile(path, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, target,
-        GhostShaderFlags(), 0, out, &err);
-    if (FAILED(hr))
-    {
-        if (err) OutputDebugStringA((char*)err->GetBufferPointer());
-        return GHOST_FAIL;
-    }
-    return GHOST_OK;
+    return CompileShaderCached(path, entry, target, D3D_COMPILE_STANDARD_FILE_INCLUDE, out);
 }
 
 // Folder that GhostX.dll lives in (with the trailing backslash)
@@ -2523,7 +2563,7 @@ GhostResult GhostRebuildScenePSOs(IGhostRHI* rhi, GhostPipeline* p, unsigned int
         FAILED(device->CreateGraphicsPipelineState(&addD, IID_PPV_ARGS(&nAdd))))
         return GHOST_FAIL;
 
-    BuildFoliageScenePSO(device, p, ps.Get(), sampleCount);      // MSAA: the foliage PSO needs the same sample count
+    if (BuildFoliageScenePSO(device, p, ps.Get(), sampleCount) != GHOST_OK) p->foliagePso.Reset();
     p->pso = nMain;                                            // the GPU is idle between frames, so the old ones can go
     p->skyPso = nSky;
     p->blendPso = nBlend;

@@ -182,14 +182,14 @@ namespace GhostShell
             string err = "", sceneMsg = "";
             int sceneResult = -1;                                   // -1 = no scene file, so a new empty scene
 
-            GhostLoad.Run(owner, "Loading project: " + Path.GetFileNameWithoutExtension(path),
+            GhostSplash.Run(owner, "Loading project: " + Path.GetFileNameWithoutExtension(path),
                           GhostLoad.PlanProject(path), () =>
                           {
                               opened = GhostProject.Open(path, out string e);
                               err = e;
                               if (!opened) return;
 
-                              GhostLoad.Stage("Scanning project models...");
+                              GhostSplash.Stage("Scanning project models...");
                               GhostModels.ScanProject();                          // every .ghostmesh in Content/Models
 
                               string start = GhostProject.Current!.StartScene;

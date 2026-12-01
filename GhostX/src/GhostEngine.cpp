@@ -68,6 +68,84 @@ static GhostWorldStats g_wstats;
 struct ProbeRt { int slot = -1; unsigned int sig = 0; float stable = 0.0f, timer = 0.0f; bool dirty = true, request = false, seen = false; };
 static std::map<int, ProbeRt> g_probeRt;                   // key = volume id
 
+// ---- Camera culling overrides (Scene Settings > Camera Culling). Saved per machine ----
+struct GhostCullCfg
+{
+    int   enabled = 0;
+    float radiusScale = 1.0f;
+    float radiusPad = 0.0f;
+    float safeRadius = 0.0f;
+    float minScreenPct = 0.0f;
+    int   showSpheres = 0;
+};
+static GhostCullCfg g_cull;
+
+static void GhostCull_Clamp(GhostCullCfg& c)
+{
+    auto cf = [](float v, float lo, float hi) { return v != v ? lo : (v < lo ? lo : (v > hi ? hi : v)); };
+    c.enabled = c.enabled ? 1 : 0;
+    c.radiusScale = cf(c.radiusScale, 0.1f, 10.0f);
+    c.radiusPad = cf(c.radiusPad, 0.0f, 1000.0f);
+    c.safeRadius = cf(c.safeRadius, 0.0f, 1000.0f);
+    c.minScreenPct = cf(c.minScreenPct, 0.0f, 50.0f);
+    c.showSpheres = c.showSpheres ? 1 : 0;
+}
+
+static std::string GhostCull_IniPath()
+{
+    char base[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return "";
+    const std::string dir = std::string(base) + "\\GhostX";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    return dir + "\\culling.ini";
+}
+
+static float CullReadF(const char* ini, const char* key, float def)
+{
+    char d[48], b[48] = {};
+    snprintf(d, sizeof d, "%.4f", def);
+    GetPrivateProfileStringA("Culling", key, d, b, sizeof b, ini);
+    return (float)atof(b);
+}
+
+static void CullWriteF(const char* ini, const char* key, float v)
+{
+    char b[48];
+    snprintf(b, sizeof b, "%.4f", v);
+    WritePrivateProfileStringA("Culling", key, b, ini);
+}
+
+static void GhostCull_Load()
+{
+    const std::string ini = GhostCull_IniPath();
+    if (ini.empty()) return;
+    GhostCullCfg c;
+    c.enabled = (int)GetPrivateProfileIntA("Culling", "enabled", 0, ini.c_str());
+    c.radiusScale = CullReadF(ini.c_str(), "radiusScale", 1.0f);
+    c.radiusPad = CullReadF(ini.c_str(), "radiusPad", 0.0f);
+    c.safeRadius = CullReadF(ini.c_str(), "safeRadius", 0.0f);
+    c.minScreenPct = CullReadF(ini.c_str(), "minScreenPct", 0.0f);
+    c.showSpheres = (int)GetPrivateProfileIntA("Culling", "showSpheres", 0, ini.c_str());
+    GhostCull_Clamp(c);
+    g_cull = c;
+}
+
+static void GhostCull_Save()
+{
+    const std::string ini = GhostCull_IniPath();
+    if (ini.empty()) return;
+    WritePrivateProfileStringA("Culling", "enabled", g_cull.enabled ? "1" : "0", ini.c_str());
+    CullWriteF(ini.c_str(), "radiusScale", g_cull.radiusScale);
+    CullWriteF(ini.c_str(), "radiusPad", g_cull.radiusPad);
+    CullWriteF(ini.c_str(), "safeRadius", g_cull.safeRadius);
+    CullWriteF(ini.c_str(), "minScreenPct", g_cull.minScreenPct);
+    WritePrivateProfileStringA("Culling", "showSpheres", g_cull.showSpheres ? "1" : "0", ini.c_str());
+}
+
+
+
+
 // ---- Foliage (see the glue block at the end of this file) ----
 struct FoliageGpuChunk { GhostInstanceBuffer buf; unsigned int stamp = 0xFFFFFFFFu, count = 0; bool seen = false; };
 struct FoliShadowCaster { const GhostFoliageLayer* layer; const FoliageGpuChunk* gpu; int meshId; unsigned int slot, tex, first, count; };
@@ -179,6 +257,7 @@ static void LoadNote(const char* kind, const std::string& name)
     if (g_loadProgress) g_loadProgress(kind, name.c_str());
 }
 
+void GhostLoadNote(const char* kind, const char* name) { LoadNote(kind ? kind : "", name ? name : ""); }
 
 static float g_skyScroll[2] = { 0.0f, 0.0f };      // day / night layer scroll in degrees (play only)
 static float g_cloudScroll[2] = { 0.0f, 0.0f };    // cloud U / V offset (play only)
@@ -515,12 +594,13 @@ int GhostEngine_Init(HWND hwnd, unsigned int width, unsigned int height)
 {
     g_width = width; g_height = height;
     GhostParticles_Bind(&g_scene.particles); GhostParticles_SetIdAllocator(ParticleAllocId);
+    LoadNote("Step", "Creating DirectX 12 device");
     g_rhi = CreateRHI(RHIType::DX12);
     if (!g_rhi) return -1;
     GhostFmt().requested = (GhostColorMode)g_colorModeWanted;
     if (g_rhi->Init(hwnd, width, height) != GHOST_OK) return -1;
     ResolveSceneFormat();                                   // NEW
-
+    LoadNote("Step", "Compiling core shaders");
     GhostPipelineDesc pd = {};
     pd.width = width;
     pd.height = height;
@@ -528,20 +608,28 @@ int GhostEngine_Init(HWND hwnd, unsigned int width, unsigned int height)
     // Pipeline still takes device/cmdlist via the RHI accessors —
     // these are thin wrappers, no D3D12 types leak into Engine.
     if (GhostPipelineCreate(g_rhi, &pd, &g_pipeline) != GHOST_OK) return -1;
+    LoadNote("Step", "Uploading meshes");
     if (GhostUploadMeshes(g_rhi, g_pipeline) != GHOST_OK) return -1;
 
     //add failure is not fatal, MSAA just stays unavailable??
+    LoadNote("Step", "Antialiasing");                               // before GhostMSAA_Init
     GhostMSAA_Init(g_rhi, g_msaa);
-    GhostTAA_Init(g_rhi, g_taa);                  // failure is not fatal: TAA just stays unavailable
-    GhostSMAA_Init(g_rhi, g_smaa);                // failure is not fatal: SMAA just stays unavailable
-    GhostFXAA_Init(g_rhi, g_fxaa);                // failure is not fatal: FXAA just stays unavailable
-    if (GhostPost_Init(g_rhi, g_post) != GHOST_OK) return -1;     // the HDR path is not optional
-    GhostProbe_Init(g_rhi, g_probe);                          // not fatal: without it reflection captures stay unavailable
-    GhostWorld_Load(g_world);                                 // view distance + streaming settings from the last session
-    GhostShafts_Init(g_rhi, g_shafts);                        // not fatal: without it shafts stay off
-    GhostProf_Init(g_rhi, g_prof);                            // not fatal: no overlay timings without it
-    GhostAudio_Init();                            // not fatal: with no sound device every audio call does nothing
+    GhostTAA_Init(g_rhi, g_taa);
+    GhostSMAA_Init(g_rhi, g_smaa);
+    GhostFXAA_Init(g_rhi, g_fxaa);
+    LoadNote("Step", "Post processing");                            // before GhostPost_Init
+    if (GhostPost_Init(g_rhi, g_post) != GHOST_OK) return -1;
+    LoadNote("Step", "Reflection probes");
+    GhostProbe_Init(g_rhi, g_probe);
+    GhostWorld_Load(g_world);
+    GhostCull_Load();
+    LoadNote("Step", "Light shafts");
+    GhostShafts_Init(g_rhi, g_shafts);
+    GhostProf_Init(g_rhi, g_prof);
+    LoadNote("Step", "Audio");
+    GhostAudio_Init();
     if (GhostAudioBank_Count() == 0) GhostAudioBank_Load(g_projectRoot);
+    LoadNote("Step", "Textures");                                   // before the built-in textures block
     // ---- Built-in textures: id 0 = white (untextured draws), id 1 = checkerboard (UV debugging) ----
     {
         const unsigned char white[4] = { 255, 255, 255, 255 };
@@ -753,7 +841,7 @@ static void BuildSceneCB(const GhostScene& s, GhostSceneCB& out, float timeSec)
         g.dirType[0] = fwd.x; g.dirType[1] = fwd.y; g.dirType[2] = fwd.z;
         g.dirType[3] = (float)(int)l.type;
         g.colorIntensity[0] = l.color[0]; g.colorIntensity[1] = l.color[1];
-        g.colorIntensity[2] = l.color[2]; g.colorIntensity[3] = l.intensity * l.celestialFade;
+        g.colorIntensity[2] = l.color[2]; g.colorIntensity[3] = inten * l.celestialFade;
         g.lshadow[0] = l.shadowStrength; g.lshadow[1] = l.shadowBias; g.lshadow[2] = l.shadowSoft;
         g.rectRight[0] = right.x; g.rectRight[1] = right.y; g.rectRight[2] = right.z;
         g.rectRight[3] = l.width * 0.5f;
@@ -1409,7 +1497,22 @@ void GhostEngine_SetObject(const GhostObjectInfo* in)
             return;
         }
 }
+void GhostEngine_GetCullSettings(GhostCullInfo* out)
+{
+    if (!out) return;
+    *out = { g_cull.enabled, g_cull.radiusScale, g_cull.radiusPad, g_cull.safeRadius, g_cull.minScreenPct, g_cull.showSpheres };
+}
 
+void GhostEngine_SetCullSettings(const GhostCullInfo* in)
+{
+    if (!in) return;
+    GhostCullCfg c;
+    c.enabled = in->enabled; c.radiusScale = in->radiusScale; c.radiusPad = in->radiusPad;
+    c.safeRadius = in->safeRadius; c.minScreenPct = in->minScreenPct; c.showSpheres = in->showSpheres;
+    GhostCull_Clamp(c);
+    g_cull = c;
+    GhostCull_Save();
+}
 int GhostEngine_GetLight(int id, GhostLightInfo* out)
 {
     if (!out) return 0;
@@ -1573,7 +1676,42 @@ static bool HasMaskedFace(const GhostObject& o)
         if (o.faces[f].alphaMode == 1 && o.faces[f].textureId > 0) return true;
     return false;
 }
+
 static float ObjectCullRadius(const GhostObject& o);
+
+static float ObjectCullRadiusEff(const GhostObject& o)
+{
+    float r = ObjectCullRadius(o);
+    if (g_cull.enabled) r = r * g_cull.radiusScale + g_cull.radiusPad;
+    return r;
+}
+
+// true = draw it. With the override off this is exactly the old sphere test.
+static bool ObjectPassesCull(const GhostObject& o, const GhostFrustum& fr, const GhostVec3& eye,
+    const GhostMat4& proj, bool allowSizeCull)
+{
+    if (!g_cull.enabled) return GhostFrustum_Sphere(fr, o.position, ObjectCullRadius(o));
+
+    if (o.role == GHOST_ROLE_PLAYER) return true;                                       // never cull the player
+    if (g_playState == GhostPlayState::Editing && IsSelected(o.id)) return true;        // or what you are editing
+
+    const float r = ObjectCullRadiusEff(o);
+    const float d = (o.position - eye).Length();
+    if (d - r <= g_cull.safeRadius) return true;                                        // safe radius around the camera
+
+    if (allowSizeCull && g_cull.minScreenPct > 0.0f)                                    // too small on screen: skip
+    {
+        const GhostVec3 mn = GhostObject_Min(o), mx = GhostObject_Max(o);
+        const float ex = fmaxf(fabsf(mn.x), fabsf(mx.x)) * fabsf(o.scale.x);
+        const float ey = fmaxf(fabsf(mn.y), fabsf(mx.y)) * fabsf(o.scale.y);
+        const float ez = fmaxf(fabsf(mn.z), fabsf(mx.z)) * fabsf(o.scale.z);
+        const float real = sqrtf(ex * ex + ey * ey + ez * ez);
+        if (real * proj.m[1][1] / fmaxf(d, 0.01f) * 100.0f < g_cull.minScreenPct) return false;
+    }
+    return GhostFrustum_Sphere(fr, o.position, r);
+}
+
+
 
 static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const GhostVec3& forward, unsigned int rw, unsigned int rh,
     float tanHalfY = 0.0f, float aspect = 1.0f)       // tanHalfY 0 = no camera frustum known (probe capture): no cascades
@@ -2732,7 +2870,34 @@ static void OverlayMarquee(const GhostVec3& eye)
     const float bc[4] = { 0.40f, 0.80f, 1.0f, 1.0f };
     for (int k = 0; k < 4; k++) { g_ov.Line(P[k], P[(k + 1) % 4], bc, 1.5f, false); g_ov.Point(P[k], 5.0f, bc); }
 }
+static GhostMat4 CullProj(const GhostMat4& proj);     // defined further down
 
+// Debug: each object's culling sphere. Green = drawn, red = culled
+static void OverlayCullSpheres(const GhostMat4& view, const GhostMat4& proj, const GhostVec3& eye)
+{
+    GhostFrustum fr;
+    GhostFrustum_FromVP(fr, CullProj(proj) * view);
+    for (const GhostObject& o : g_scene.objects)
+    {
+        if (o.tileMap.enabled) continue;
+        if (g_ov.top.size() > 90000) break;                    // overlay vertex budget
+        const float r = ObjectCullRadiusEff(o);
+        const bool vis = ObjectPassesCull(o, fr, eye, proj, true);
+        const float col[4] = { vis ? 0.35f : 1.0f, vis ? 0.95f : 0.30f, vis ? 0.45f : 0.30f, 0.7f };
+        for (int axis = 0; axis < 3; axis++)
+        {
+            GhostVec3 prev;
+            for (int i = 0; i <= 16; i++)
+            {
+                const float a = (float)i / 16.0f * 2.0f * GHOST_PI;
+                const float c = cosf(a) * r, s = sinf(a) * r;
+                const GhostVec3 p = o.position + (axis == 0 ? GhostVec3(0, c, s) : (axis == 1 ? GhostVec3(c, 0, s) : GhostVec3(c, s, 0)));
+                if (i > 0) g_ov.Line(prev, p, col, 1.0f, false);
+                prev = p;
+            }
+        }
+    }
+}
 
 static void DrawViewportOverlay(const GhostMat4& view, const GhostMat4& proj, const GhostVec3& eye,
     unsigned int rw, unsigned int rh, bool editing)
@@ -2797,6 +2962,7 @@ static void DrawViewportOverlay(const GhostMat4& view, const GhostMat4& proj, co
         }
     }
     if (g_world.showCells) OverlayLandscapeCells();
+    if (g_cull.showSpheres) OverlayCullSpheres(view, proj, eye);
 
     if (editing)
     {
@@ -3056,10 +3222,6 @@ static float ObjectCullRadius(const GhostObject& o)
     return r * 1.25f + infl + 0.5f;
 }
 
-static bool ObjectVisible(const GhostObject& o, const GhostFrustum& fr)
-{
-    return GhostFrustum_Sphere(fr, o.position, ObjectCullRadius(o));
-}
 
 // The culling frustum is a little wider than the camera's, so nothing pops out at the screen edges
 static GhostMat4 CullProj(const GhostMat4& proj)
@@ -3195,7 +3357,7 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
     {
         if (preview && o.id != soloId) continue;
         if (!o.visible && g_playState != GhostPlayState::Editing) continue;   // hidden in game
-        if (cullOn && !o.tileMap.enabled && !ObjectVisible(o, fr)) { g_wstats.objectsCulled++; continue; }
+        if (cullOn && !o.tileMap.enabled && !ObjectPassesCull(o, fr, eye, proj, !g_inProbeCapture)) { g_wstats.objectsCulled++; continue; }
         float fadeEnd = 0.0f;                                              // object draw distance (0 = off)
         if (fxOn && !o.tileMap.enabled && o.role != GHOST_ROLE_PLAYER && !(overlays && IsSelected(o.id)))
         {

@@ -150,26 +150,21 @@ inline std::vector<GhostMeshInfo> GhostBuildBuiltinMeshes()
     def(GHOST_MESH_SHIP, "Ship", { -3.2f, -1.0f, -3.0f }, { 3.2f, 3.0f, 11.0f }, { 0.1f, 0.1f, 0.1f }, 10, 6, shipFaces);
     def(GHOST_MESH_SQUARE, "Square", { -0.5f, -0.5f, -0.5f }, { 0.5f, 0.5f, 0.5f }, { 1, 1, 0.25f }, 24, 12, cubeFaces);
     def(GHOST_MESH_QUAD, "Sprite", { -0.5f, -0.5f, -0.25f }, { 0.5f, 0.5f, 0.25f }, { 1, 1, 1 }, 4, 2, { { "Face", 0, 6 } });
-    def(GHOST_MESH_CYLINDER, "Cylinder", { -0.5f,-0.5f,-0.5f }, { 0.5f, 0.5f, 0.5f }, { 1,1,1 }, 0, 0,
-        { { "Top",0,0 },{ "Bottom",0,0 },{ "Side",0,0 } });
-    def(GHOST_MESH_CONE, "Cone", { -0.5f,-0.5f,-0.5f }, { 0.5f, 0.5f, 0.5f }, { 1,1,1 }, 0, 0,
-        { { "Bottom",0,0 },{ "Side",0,0 } });
-    def(GHOST_MESH_CAPSULE, "Capsule", { -0.5f,-1.0f,-0.5f }, { 0.5f, 1.0f, 0.5f }, { 1,1,1 }, 0, 0,
-        { { "Body",0,0 } });
-    def(GHOST_MESH_PLANE, "Plane", { -0.5f, 0.0f,-0.5f }, { 0.5f, 0.0f, 0.5f }, { 1,1,1 }, 0, 0,
-        { { "Face",0,0 } });
-    def(GHOST_MESH_UVSPHERE, "UV Sphere", { -0.5f,-0.5f,-0.5f }, { 0.5f, 0.5f, 0.5f }, { 1,1,1 }, 0, 0,
-        { { "Body",0,0 } });
-    def(GHOST_MESH_ICOSPHERE, "Ico Sphere", { -0.5f,-0.5f,-0.5f }, { 0.5f, 0.5f, 0.5f }, { 1,1,1 }, 0, 0,
-        { { "Body",0,0 } });
-    def(GHOST_MESH_TORUS, "Torus", { -0.5f,-0.15f,-0.5f }, { 0.5f, 0.15f, 0.5f }, { 1,1,1 }, 0, 0,
-        { { "Body",0,0 } });
-    def(GHOST_MESH_PYRAMID, "Pyramid", { -0.5f,-0.5f,-0.5f }, { 0.5f, 0.5f, 0.5f }, { 1,1,1 }, 0, 0,
-        { { "Bottom",0,0 },{ "Front",0,0 },{ "Back",0,0 },{ "Left",0,0 },{ "Right",0,0 } });
-    def(GHOST_MESH_WEDGE, "Wedge", { -0.5f,-0.5f,-0.5f }, { 0.5f, 0.5f, 0.5f }, { 1,1,1 }, 0, 0,
-        { { "Bottom",0,0 },{ "Back",0,0 },{ "Slope",0,0 },{ "Left",0,0 },{ "Right",0,0 } });
-    def(GHOST_MESH_DISC, "Disc", { -0.5f,-0.02f,-0.5f }, { 0.5f, 0.02f, 0.5f }, { 1,1,1 }, 0, 0,
-        { { "Top",0,0 },{ "Bottom",0,0 },{ "Side",0,0 } });
+    def(GHOST_MESH_CYLINDER, "Cylinder", { -0.5f,-0.5f,-0.5f }, { 0.5f,0.5f,0.5f }, { 1,1,1 }, 68, 64,
+        { { "Top",0,48 },{ "Bottom",48,48 },{ "Side",96,96 } });
+    def(GHOST_MESH_CONE, "Cone", { -0.5f,-0.5f,-0.5f }, { 0.5f,0.5f,0.5f }, { 1,1,1 }, 50, 32,
+        { { "Bottom",0,48 },{ "Side",48,48 } });
+    def(GHOST_MESH_CAPSULE, "Capsule", { -0.5f,-1.0f,-0.5f }, { 0.5f,1.0f,0.5f }, { 1,1,1 }, 238, 416, { { "Body",0,1248 } });
+    def(GHOST_MESH_PLANE, "Plane", { -0.5f,0.0f,-0.5f }, { 0.5f,0.0f,0.5f }, { 1,1,1 }, 121, 200, { { "Face",0,600 } });
+    def(GHOST_MESH_UVSPHERE, "UV Sphere", { -0.5f,-0.5f,-0.5f }, { 0.5f,0.5f,0.5f }, { 1,1,1 }, 221, 384, { { "Body",0,1152 } });
+    def(GHOST_MESH_ICOSPHERE, "Ico Sphere", { -0.5f,-0.5f,-0.5f }, { 0.5f,0.5f,0.5f }, { 1,1,1 }, 312, 320, { { "Body",0,960 } });
+    def(GHOST_MESH_TORUS, "Torus", { -0.5f,-0.15f,-0.5f }, { 0.5f,0.15f,0.5f }, { 1,1,1 }, 325, 576, { { "Body",0,1728 } });
+    def(GHOST_MESH_PYRAMID, "Pyramid", { -0.5f,-0.5f,-0.5f }, { 0.5f,0.5f,0.5f }, { 1,1,1 }, 16, 6,
+        { { "Bottom",0,6 },{ "Front",6,3 },{ "Back",9,3 },{ "Left",12,3 },{ "Right",15,3 } });
+    def(GHOST_MESH_WEDGE, "Wedge", { -0.5f,-0.5f,-0.5f }, { 0.5f,0.5f,0.5f }, { 1,1,1 }, 18, 8,
+        { { "Bottom",0,6 },{ "Back",6,6 },{ "Slope",12,6 },{ "Left",18,3 },{ "Right",21,3 } });
+    def(GHOST_MESH_DISC, "Disc", { -0.5f,-0.02f,-0.5f }, { 0.5f,0.02f,0.5f }, { 1,1,1 }, 68, 64,
+        { { "Top",0,48 },{ "Bottom",48,48 },{ "Side",96,96 } });
     return v;
 }
 

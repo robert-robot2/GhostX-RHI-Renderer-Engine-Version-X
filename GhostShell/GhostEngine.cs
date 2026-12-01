@@ -365,6 +365,14 @@ namespace GhostShell
         public float renderScale;
         public int shadowSlices, shadowDraws, shadowLightsOff;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GhostCullInfo
+    {
+        public int enabled;
+        public float radiusScale, radiusPad, safeRadius, minScreenPct;
+        public int showSpheres;
+    }
+
     internal static class GhostEngine
     {
         private const string DllName = "GhostX.dll";
@@ -879,6 +887,8 @@ namespace GhostShell
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_SetShadowDebug(int on);
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern int GhostEngine_GetShadowDebug();
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_GetCullSettings(out GhostCullInfo c);
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_SetCullSettings(ref GhostCullInfo c);
 
 
     }

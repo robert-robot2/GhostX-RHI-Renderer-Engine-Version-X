@@ -19,4 +19,9 @@
 	<ItemGroup>
 		<None Update="Fonts\**" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
+	<ItemGroup>
+		<None Update="Splash\GhostSplash001.png">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+		</None>
+	</ItemGroup>
 </Project>
