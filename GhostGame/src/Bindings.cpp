@@ -1,11 +1,16 @@
 #include "../Game.h"
 
-
 // Bindings.cpp
 
-static const char* kLabel[ACT_COUNT] = { "Move Left", "Move Right", "Move Forward", "Move Back", "Sprint / Hold Shell", "Jump", "Attack" };
-static const int   kDefault[ACT_COUNT] = { 'A', 'D', 'W', 'S', VK_SHIFT, VK_SPACE, VK_LBUTTON };
-static int s_key[ACT_COUNT];
+static const char* kLabel[ACT_COUNT] = { "Move Left", "Move Right", "Move Forward", "Move Back", "Sprint / Hold Shell", "Jump", "Attack",
+                                         "Camera Left", "Camera Right", "Camera Reset", "Interact / Enter Pipe", "Pause / Options" };
+// names used in the files (never change these: saved files and GameControls.cfg use them)
+static const char* kName[ACT_COUNT] = { "Left", "Right", "Forward", "Back", "Sprint", "Jump", "Attack",
+                                        "CamLeft", "CamRight", "CamReset", "Interact", "Pause" };
+static const int   kDefault[ACT_COUNT] = { 'A', 'D', 'W', 'S', VK_SHIFT, VK_SPACE, VK_LBUTTON, 'Q', 'E', 'Z', 'F', VK_F10 };
+
+static int s_def[ACT_COUNT];   // built-in defaults, overridden by Content/Input/GameControls.cfg (editor: Settings > Key Binds > Game Controls)
+static int s_key[ACT_COUNT];   // in use: the defaults + what this player changed
 
 static int    s_listen = -1;          // action being rebound, -1 = not listening
 static char   s_msg[64] = "";
@@ -16,18 +21,19 @@ static void Say(const char* m) { strcpy_s(s_msg, m); s_msgUntil = G->GetTime() +
 // Arrow keys always move too (Left/Right only, as before: Up/Down stay fireball aim / crouch)
 static int Alias(int act) { return act == ACT_LEFT ? VK_LEFT : (act == ACT_RIGHT ? VK_RIGHT : 0); }
 
-// Keys that can never be bound: they have fixed jobs elsewhere
+// Keys that can never be bound: they have fixed jobs elsewhere (Esc, menu Back, arrows, window fullscreen)
 static bool Reserved(int vk)
 {
     switch (vk)
     {
-    case VK_ESCAPE: case VK_F10: case VK_BACK:
+    case VK_ESCAPE: case VK_BACK: case VK_F11:
     case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
-    case 'Z': case 'F': case 'Q': case 'E':
         return true;
     }
     return false;
 }
+
+static bool Valid(int vk) { return vk == VK_LBUTTON || (vk >= 8 && vk < 255 && !Reserved(vk)); }
 
 // Which key codes the "press a key" scan looks at
 static bool Scannable(int vk)
@@ -38,9 +44,56 @@ static bool Scannable(int vk)
     return true;
 }
 
-static void Defaults() { for (int i = 0; i < ACT_COUNT; i++) s_key[i] = kDefault[i]; }
+// ---- file parsing: "Name=VK" lines. Lines without '=' (comments, the old plain-number format) are skipped ----
+static bool ParseLine(char* line, int& act, int& vk)
+{
+    char* eq = strchr(line, '=');
+    if (!eq) return false;
+    *eq = 0;
+    char* name = line;
+    while (*name == ' ' || *name == '\t') name++;
+    size_t n = strlen(name);
+    while (n > 0 && (name[n - 1] == ' ' || name[n - 1] == '\t')) name[--n] = 0;
+    vk = atoi(eq + 1);
+    for (int i = 0; i < ACT_COUNT; i++)
+        if (_stricmp(name, kName[i]) == 0) { act = i; return true; }
+    return false;
+}
 
-// ---- save / load: %APPDATA%\AdventuresOfCube\keybinds.txt ----
+// t holds the fallback values. false = the file has an invalid key or a duplicate (the caller ignores the file)
+static bool ReadKeys(FILE* f, int* t)
+{
+    char line[128];
+    while (fgets(line, sizeof line, f))
+    {
+        int act = 0, vk = 0;
+        if (!ParseLine(line, act, vk)) continue;
+        if (!Valid(vk)) return false;
+        t[act] = vk;
+    }
+    for (int i = 0; i < ACT_COUNT; i++)
+        for (int j = i + 1; j < ACT_COUNT; j++)
+            if (t[i] == t[j]) return false;
+    return true;
+}
+
+// ---- the project's defaults (written by the editor) ----
+static void LoadProjectDefaults()
+{
+    memcpy(s_def, kDefault, sizeof s_def);
+    char p[MAX_PATH];
+    if (!G->ResolvePath || !G->ResolvePath("Content/Input/GameControls.cfg", p, sizeof p)) return;
+    FILE* f = nullptr;
+    if (fopen_s(&f, p, "r") != 0 || !f) return;                       // no file: the built-in defaults
+    int t[ACT_COUNT];
+    memcpy(t, s_def, sizeof t);
+    const bool ok = ReadKeys(f, t);
+    fclose(f);
+    if (ok) memcpy(s_def, t, sizeof s_def);
+    else G->Log("Content/Input/GameControls.cfg has a bad or duplicate key: using the built-in defaults");
+}
+
+// ---- the player's changes: %APPDATA%\AdventuresOfCube\keybinds.txt (only keys that differ from the defaults) ----
 static bool CfgPath(char* out, size_t n)
 {
     char base[MAX_PATH];
@@ -57,7 +110,9 @@ static void Save()
     if (!CfgPath(p, sizeof p)) return;
     FILE* f = nullptr;
     if (fopen_s(&f, p, "w") != 0 || !f) return;
-    for (int i = 0; i < ACT_COUNT; i++) fprintf(f, "%d\n", s_key[i]);
+    fprintf(f, "# keys that differ from the project defaults\n");
+    for (int i = 0; i < ACT_COUNT; i++)
+        if (s_key[i] != s_def[i]) fprintf(f, "%s=%d\n", kName[i], s_key[i]);
     fclose(f);
 }
 
@@ -68,30 +123,29 @@ static void Load()
     FILE* f = nullptr;
     if (fopen_s(&f, p, "r") != 0 || !f) return;
     int t[ACT_COUNT];
-    bool ok = true;
-    for (int i = 0; i < ACT_COUNT && ok; i++)
-    {
-        if (fscanf_s(f, "%d", &t[i]) != 1) { ok = false; break; }
-        if (!(t[i] == VK_LBUTTON || (t[i] >= 8 && t[i] < 255 && !Reserved(t[i])))) ok = false;
-        for (int j = 0; j < i && ok; j++) if (t[j] == t[i]) ok = false;   // no duplicates
-    }
+    memcpy(t, s_key, sizeof t);
+    const bool ok = ReadKeys(f, t);
     fclose(f);
-    if (ok) for (int i = 0; i < ACT_COUNT; i++) s_key[i] = t[i];
+    if (ok) memcpy(s_key, t, sizeof s_key);
 }
 
 // =====================  GAMEPAD BINDINGS  =====================
 static const char* kPadBtn[GHOST_PAD_BUTTON_COUNT] =
 { "A", "B", "X", "Y", "L1", "R1", "Select", "Start", "L3", "R3", "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right" };
 // order: Left, Right, Forward, Back, Sprint, Jump, Attack
-static const int kPadDefault[ACT_COUNT] = { GHOST_PAD_LEFT, GHOST_PAD_RIGHT, GHOST_PAD_UP, GHOST_PAD_DOWN, GHOST_PAD_X, GHOST_PAD_A, GHOST_PAD_B };
-static int s_pad[ACT_COUNT];
+static const int kPadDefault[ACT_PLAYER_COUNT] = { GHOST_PAD_LEFT, GHOST_PAD_RIGHT, GHOST_PAD_UP, GHOST_PAD_DOWN, GHOST_PAD_X, GHOST_PAD_A, GHOST_PAD_B };
+// the extra actions sit on fixed buttons: Camera Left, Camera Right (right stick), Camera Reset = R1, Interact = L1, Pause = Start
+static const int kPadFixed[ACT_COUNT - ACT_PLAYER_COUNT] = { -1, -1, GHOST_PAD_RB, GHOST_PAD_LB, GHOST_PAD_START };
+static int s_pad[ACT_PLAYER_COUNT];
 static int s_padListen = -1;
 
-// L1 = pipe, R1 = view switch, Start = pause: the game reads their synthesized keys (F, Z, F10)
+static int PadBtn(int a) { return a < ACT_PLAYER_COUNT ? s_pad[a] : kPadFixed[a - ACT_PLAYER_COUNT]; }
+
+// L1 = pipe, R1 = camera reset, Start = pause: fixed jobs
 static bool PadReserved(int b) { return b == GHOST_PAD_LB || b == GHOST_PAD_RB || b == GHOST_PAD_START; }
 static bool PadValid(int b) { return b >= 0 && b < GHOST_PAD_BUTTON_COUNT && !PadReserved(b); }
 
-static void PadDefaults() { for (int i = 0; i < ACT_COUNT; i++) s_pad[i] = kPadDefault[i]; }
+static void PadDefaults() { for (int i = 0; i < ACT_PLAYER_COUNT; i++) s_pad[i] = kPadDefault[i]; }
 
 static bool PadPath(char* out, size_t n)
 {
@@ -109,7 +163,7 @@ static void PadSave()
     if (!PadPath(p, sizeof p)) return;
     FILE* f = nullptr;
     if (fopen_s(&f, p, "w") != 0 || !f) return;
-    for (int i = 0; i < ACT_COUNT; i++) fprintf(f, "%d\n", s_pad[i]);
+    for (int i = 0; i < ACT_PLAYER_COUNT; i++) fprintf(f, "%d\n", s_pad[i]);
     fclose(f);
 }
 
@@ -119,15 +173,15 @@ static void PadLoad()
     if (!PadPath(p, sizeof p)) return;
     FILE* f = nullptr;
     if (fopen_s(&f, p, "r") != 0 || !f) return;
-    int t[ACT_COUNT];
+    int t[ACT_PLAYER_COUNT];
     bool ok = true;
-    for (int i = 0; i < ACT_COUNT && ok; i++)
+    for (int i = 0; i < ACT_PLAYER_COUNT && ok; i++)
     {
         if (fscanf_s(f, "%d", &t[i]) != 1 || !PadValid(t[i])) { ok = false; break; }
         for (int j = 0; j < i && ok; j++) if (t[j] == t[i]) ok = false;
     }
     fclose(f);
-    if (ok) for (int i = 0; i < ACT_COUNT; i++) s_pad[i] = t[i];
+    if (ok) for (int i = 0; i < ACT_PLAYER_COUNT; i++) s_pad[i] = t[i];
 }
 
 // Pad buttons / sticks currently held. While true, any key the engine "presses" is the pad talking.
@@ -144,29 +198,36 @@ static bool PadMode() { return G->PadConnected() && G->PadActive(); }
 static int PadAssign(int act, int b)
 {
     int swapped = -1;
-    for (int i = 0; i < ACT_COUNT; i++)
+    for (int i = 0; i < ACT_PLAYER_COUNT; i++)
         if (i != act && s_pad[i] == b) { s_pad[i] = s_pad[act]; swapped = i; break; }
     s_pad[act] = b;
     PadSave();
     return swapped;
 }
 
-void Bind_Init() { Defaults(); Load(); PadDefaults(); PadLoad(); s_listen = -1; s_padListen = -1; }
-void Bind_Reset() { Defaults(); Save(); }
+void Bind_Init()
+{
+    LoadProjectDefaults();
+    memcpy(s_key, s_def, sizeof s_key);
+    Load();
+    PadDefaults(); PadLoad();
+    s_listen = -1; s_padListen = -1;
+}
+void Bind_Reset() { memcpy(s_key, s_def, sizeof s_key); Save(); }
 
 bool Bind_Down(int a)
 {
-    if (PadMode()) return G->PadButtonDown(s_pad[a]) != 0;
+    if (PadMode()) { const int b = PadBtn(a); return b >= 0 && G->PadButtonDown(b) != 0; }
     return G->KeyDown(s_key[a]) || (Alias(a) && G->KeyDown(Alias(a)));
 }
 bool Bind_Pressed(int a)
 {
-    if (PadMode()) return G->PadButtonPressed(s_pad[a]) != 0;
+    if (PadMode()) { const int b = PadBtn(a); return b >= 0 && G->PadButtonPressed(b) != 0; }
     return G->KeyPressed(s_key[a]) || (Alias(a) && G->KeyPressed(Alias(a)));
 }
 bool Bind_Released(int a)
 {
-    if (PadMode()) return G->PadButtonReleased(s_pad[a]) != 0;
+    if (PadMode()) { const int b = PadBtn(a); return b >= 0 && G->PadButtonReleased(b) != 0; }
     return G->KeyReleased(s_key[a]) || (Alias(a) && G->KeyReleased(Alias(a)));
 }
 
@@ -196,7 +257,7 @@ static void KeyName(int vk, char* out, int n)
 }
 void Bind_Name(int act, char* out, int n) { KeyName(s_key[act], out, n); }
 
-// ---- the Keyboard tab ----
+// ---- the Keyboard tab (rows KeyBind0..KeyBind11: rows missing from the .ghostui are simply skipped) ----
 bool Keys_Listening() { return s_listen >= 0; }
 void Keys_CancelListen() { s_listen = -1; }
 
@@ -251,7 +312,11 @@ void Keys_Update(int ui)
 
 
 // ---- the Gamepad tab ----
-void Pad_Name(int act, char* out, int n) { strcpy_s(out, n, kPadBtn[s_pad[act]]); }
+void Pad_Name(int act, char* out, int n)
+{
+    const int b = PadBtn(act);
+    strcpy_s(out, n, b >= 0 ? kPadBtn[b] : "Right Stick");
+}
 bool Pad_Listening() { return s_padListen >= 0; }
 void Pad_CancelListen() { s_padListen = -1; }
 
@@ -276,7 +341,7 @@ void Pad_Update(int ui)
         }
     }
 
-    for (int i = 0; i < ACT_COUNT; i++)
+    for (int i = 0; i < ACT_PLAYER_COUNT; i++)
     {
         snprintf(row, sizeof row, "PadBind%d", i);
         if (!G->UIButtonClicked(ui, row)) continue;
@@ -285,7 +350,7 @@ void Pad_Update(int ui)
     }
     if (G->UIButtonClicked(ui, "PadReset")) { PadDefaults(); PadSave(); s_padListen = -1; Say("Pad reset to default"); }
 
-    for (int i = 0; i < ACT_COUNT; i++)
+    for (int i = 0; i < ACT_PLAYER_COUNT; i++)
     {
         snprintf(row, sizeof row, "PadBind%d", i);
         if (i == s_padListen) snprintf(line, sizeof line, "%s:  press a button...", kLabel[i]);

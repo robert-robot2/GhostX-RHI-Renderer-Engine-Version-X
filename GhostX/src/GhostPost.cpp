@@ -1431,10 +1431,10 @@ float4 AeVS(uint vid : SV_VertexID) : SV_POSITION
 float AePS(float4 pos : SV_POSITION) : SV_TARGET
 {
     float sum = 0.0f, wsum = 0.0f;
-    [loop] for (int y = 0; y < 16; y++)
-        [loop] for (int x = 0; x < 16; x++)
-        {
-            const float2 uv = (float2((float)x, (float)y) + 0.5f) / 16.0f;
+[loop] for (int y = 0; y < 8; y++)
+    [loop] for (int x = 0; x < 8; x++)
+    {
+        const float2 uv = (float2((float)x, (float)y) + 0.5f) / 8.0f;
             const float3 lin = pow(max(gHdr.SampleLevel(sLin, uv, 0).rgb, 0.0f), 2.2f);
             const float lum = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
             const float2 q = uv - 0.5f;

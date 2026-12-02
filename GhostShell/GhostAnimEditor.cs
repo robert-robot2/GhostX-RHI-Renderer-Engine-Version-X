@@ -1073,7 +1073,7 @@ namespace GhostShell
 
             _frames.KeyDown += (s, e) =>
             {
-                if (e.KeyCode != Keys.Delete) return;
+                if (GhostKeyBinds.Normalize(e.KeyData) != GhostKeyBinds.Get(KeyIds.AnimRemoveFrames)) return;
                 RemoveFrames();
                 e.Handled = true; e.SuppressKeyPress = true;
             };

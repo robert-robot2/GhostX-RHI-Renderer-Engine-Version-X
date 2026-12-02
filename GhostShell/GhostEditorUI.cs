@@ -262,6 +262,11 @@ namespace GhostShell
     { public static readonly string[] Names = { "Manual distance", "Camera orbit target", "Screen centre (auto)" }; protected override string[] Items => Names; }
     internal sealed class QualityLevelConverter : FixedListConverter
     { public static readonly string[] Names = { "Low", "Medium", "High", "Ultra (no limits)" }; protected override string[] Items => Names; }
+
+    internal sealed class QualityPresetConverter : FixedListConverter
+    { public static readonly string[] Names = { "(choose)", "Low", "Medium", "High", "Ultra (no limits)" }; protected override string[] Items => Names; }
+
+
     internal sealed class AnisoConverter : FixedListConverter
     {
         public static readonly string[] Names = { "Off", "2x", "4x", "8x", "16x" };
@@ -769,7 +774,7 @@ namespace GhostShell
     internal sealed class ContentsConverter : FixedListConverter
     { public static readonly string[] Names = { "Role default", "Nothing", "Coin", "Power-up" }; protected override string[] Items => Names; }
     internal sealed class PortalTriggerConverter : FixedListConverter
-    { public static readonly string[] Names = { "Touch (walk through)", "Press Down", "Press F" }; protected override string[] Items => Names; }
+    { public static readonly string[] Names = { "Touch (walk through)", "Press Down", "Press Interact key" }; protected override string[] Items => Names; }
 
      internal sealed class PowerTypeConverter : FixedListConverter
     { public static readonly string[] Names = { "Auto (mushroom, then flower)", "Mushroom", "Fire Flower", "Star", "1-Up", "Spinning Coin" }; protected override string[] Items => Names; }
@@ -1879,7 +1884,8 @@ namespace GhostShell
                 return r;
             }
         }
-
+        [Category("Shadows"), DisplayName("Cull Shadow Casters (skip objects outside each shadow map)")]
+        public bool ShadowCull { get => GetWorld().shadowCull != 0; set { var w = GetWorld(); w.shadowCull = value ? 1 : 0; SetWorld(w); } }
 
         [Category("Display (restart to apply)"), DisplayName("Color Mode")]
         [TypeConverter(typeof(ColorModeConverter))]
@@ -2274,34 +2280,82 @@ namespace GhostShell
         }
 
         // ---- Quality (Phase 3, per machine) ----
-        [Category("Quality (this machine)"), DisplayName("Anisotropic Filtering")]
+        [Category("Quality: Textures"), DisplayName("Anisotropic Filtering")]
         [TypeConverter(typeof(AnisoConverter))]
         public string Aniso
         {
             get { int i = Array.IndexOf(AnisoConverter.Values, GetWorld().aniso); return AnisoConverter.Names[i < 0 ? 0 : i]; }
             set { int i = Array.IndexOf(AnisoConverter.Names, value); if (i >= 0) { var w = GetWorld(); w.aniso = AnisoConverter.Values[i]; SetWorld(w); } }
         }
-        [Category("Quality (this machine)"), DisplayName("Texture Quality (mip bias, saves bandwidth)")]
+        [Category("Quality: Textures"), DisplayName("Texture Quality (mip bias, saves bandwidth)")]
         [TypeConverter(typeof(TexQualityConverter))]
         public string TextureQuality
         {
             get => TexQualityConverter.Names[Math.Clamp(GetWorld().texMip, 0, 4)];
             set { int i = Array.IndexOf(TexQualityConverter.Names, value); if (i >= 0) { var w = GetWorld(); w.texMip = i; SetWorld(w); } }
         }
-        [Category("Quality (this machine)"), DisplayName("Lighting Quality (lights, shadow res + filter cap, AO / GI / shaft samples)")]
+
+        private static string QName(int v) => QualityLevelConverter.Names[Math.Clamp(v, 0, 3)];
+        private static int QIndex(string s) => Array.IndexOf(QualityLevelConverter.Names, s);
+
+        [Category("Quality: Presets"), DisplayName("Quality Preset (sets every Quality row below)")]
+        [TypeConverter(typeof(QualityPresetConverter))]
+        public string QualityPreset
+        {
+            get => QualityPresetConverter.Names[0];
+            set
+            {
+                int i = Array.IndexOf(QualityPresetConverter.Names, value);
+                if (i <= 0) return;
+                int q = i - 1;
+                var w = GetWorld();
+                w.lightQuality = w.shadowQuality = w.aoQuality = w.giQuality = q;
+                w.shaftQuality = w.lensQuality = w.reflQuality = w.ssrQuality = q;
+                SetWorld(w);
+            }
+        }
+
+        [Category("Quality: Lighting"), DisplayName("Max Lights (4 / 8 / 12 / 16)")]
         [TypeConverter(typeof(QualityLevelConverter))]
         public string LightingQuality
-        {
-            get => QualityLevelConverter.Names[Math.Clamp(GetWorld().lightQuality, 0, 3)];
-            set { int i = Array.IndexOf(QualityLevelConverter.Names, value); if (i >= 0) { var w = GetWorld(); w.lightQuality = i; SetWorld(w); } }
-        }
-        [Category("Quality (this machine)"), DisplayName("Reflection Quality (probe resolution + rate, SSR steps)")]
+        { get => QName(GetWorld().lightQuality); set { int i = QIndex(value); if (i >= 0) { var w = GetWorld(); w.lightQuality = i; SetWorld(w); } } }
+
+        [Category("Quality: Shadows"), DisplayName("Shadow Quality (map size cap, filter cap, cascade cap)")]
+        [TypeConverter(typeof(QualityLevelConverter))]
+        public string ShadowQuality
+        { get => QName(GetWorld().shadowQuality); set { int i = QIndex(value); if (i >= 0) { var w = GetWorld(); w.shadowQuality = i; SetWorld(w); } } }
+
+        [Category("Quality: Ambient Occlusion"), DisplayName("AO Quality (samples, Low = half res)")]
+        [TypeConverter(typeof(QualityLevelConverter))]
+        public string AoQuality
+        { get => QName(GetWorld().aoQuality); set { int i = QIndex(value); if (i >= 0) { var w = GetWorld(); w.aoQuality = i; SetWorld(w); } } }
+
+        [Category("Quality: Global Illumination"), DisplayName("GI Quality (samples)")]
+        [TypeConverter(typeof(QualityLevelConverter))]
+        public string GiQuality
+        { get => QName(GetWorld().giQuality); set { int i = QIndex(value); if (i >= 0) { var w = GetWorld(); w.giQuality = i; SetWorld(w); } } }
+
+        [Category("Quality: Light Shafts + Fog Rays"), DisplayName("Shaft / God Ray Quality (steps)")]
+        [TypeConverter(typeof(QualityLevelConverter))]
+        public string ShaftQuality
+        { get => QName(GetWorld().shaftQuality); set { int i = QIndex(value); if (i >= 0) { var w = GetWorld(); w.shaftQuality = i; SetWorld(w); } } }
+
+        [Category("Quality: Lens"), DisplayName("DOF + Motion Blur Quality (samples)")]
+        [TypeConverter(typeof(QualityLevelConverter))]
+        public string LensQuality
+        { get => QName(GetWorld().lensQuality); set { int i = QIndex(value); if (i >= 0) { var w = GetWorld(); w.lensQuality = i; SetWorld(w); } } }
+
+        [Category("Quality: Reflections (Probes)"), DisplayName("Probe Quality (resolution cap + update rate)")]
         [TypeConverter(typeof(QualityLevelConverter))]
         public string ReflectionQuality
-        {
-            get => QualityLevelConverter.Names[Math.Clamp(GetWorld().reflQuality, 0, 3)];
-            set { int i = Array.IndexOf(QualityLevelConverter.Names, value); if (i >= 0) { var w = GetWorld(); w.reflQuality = i; SetWorld(w); } }
-        }
+        { get => QName(GetWorld().reflQuality); set { int i = QIndex(value); if (i >= 0) { var w = GetWorld(); w.reflQuality = i; SetWorld(w); } } }
+
+        [Category("Quality: Reflections (SSR)"), DisplayName("SSR Quality (ray steps)")]
+        [TypeConverter(typeof(QualityLevelConverter))]
+        public string SsrQuality
+        { get => QName(GetWorld().ssrQuality); set { int i = QIndex(value); if (i >= 0) { var w = GetWorld(); w.ssrQuality = i; SetWorld(w); } } }
+
+
 
         // ---- Depth of Field ----
         [Category("Lens: Depth of Field"), DisplayName("DOF Enabled")]
@@ -2748,6 +2802,9 @@ namespace GhostShell
         private GhostViewportManager _vp = null!;
         public GhostEditorUI(Form form, Panel viewport) { _form = form; _viewport = viewport; }
 
+        private GhostStatsPanel _stats = null!;
+        private PanelDock _dockStats = null!;
+
         // ---- PropertyGrid scroll preservation (uses the grid's internal scroll offset; does nothing if the framework changes) ----
         private const System.Reflection.BindingFlags AnyBF =
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
@@ -2924,6 +2981,7 @@ namespace GhostShell
 
             BuildDocking();
             _ctx = BuildContextMenu();
+            GhostKeyBinds.Changed += () => _ctx = BuildContextMenu();
             _viewport.MouseDown += (s, e) => { if (e.Button == MouseButtons.Right) _rmbDown = DateTime.UtcNow; };
             _viewport.MouseUp += (s, e) =>
             {
@@ -2974,34 +3032,18 @@ namespace GhostShell
             _viewport.Select();
         }
 
-        // Returns true if the key was consumed
+    
         // Returns true if the key was consumed
         public bool HandleKey(Keys key, bool repeat)
         {
-            Keys mods = Control.ModifierKeys;
-            bool ctrl = mods == Keys.Control, plain = mods == Keys.None;
-
-            bool isFour = key == Keys.D4 || key == Keys.NumPad4, isDelete = key == Keys.Delete;
-            bool ctrlD = ctrl && key == Keys.D, ctrlF = ctrl && key == Keys.F;
-            bool undo = ctrl && key == Keys.Z;
-            bool redo = (ctrl && key == Keys.Y) || (mods == (Keys.Control | Keys.Shift) && key == Keys.Z);
-            bool copy = ctrl && key == Keys.C, paste = ctrl && key == Keys.V;
-            bool faceKey = plain && key == Keys.F, gridKey = plain && key == Keys.G;
-            bool colKey = plain && key == Keys.H;
-            bool paintKey = plain && key == Keys.P;
-            bool brushDown = plain && key == Keys.OemOpenBrackets, brushUp = plain && key == Keys.OemCloseBrackets;
-            bool focusKey = plain && key == Keys.Z, renameKey = plain && key == Keys.F2;
-            bool fullscreenKey = plain && key == Keys.F11;
-            bool foliKey = plain && key == Keys.O;
-
-            if (!(isFour || isDelete || ctrlD || ctrlF || undo || redo || copy || paste || faceKey || gridKey ||
-                  colKey || focusKey || renameKey || paintKey || brushDown || brushUp || fullscreenKey || foliKey))
-                return false;
+            KeyAction? act = GhostKeyBinds.Find(GhostKeyBinds.Chord(key));
+            if (act == null || act.Route != KeyRoute.Editor) return false;      // not ours (menu shortcuts and fly keys are handled elsewhere)
 
             // Never act while a modal dialog (Rename prompt, color picker, Array dialog...) is open
             if (Form.ActiveForm is { Modal: true }) return false;
 
-            if (fullscreenKey) return ToggleFullscreenForFocus();
+            string id = act.Id;
+            if (id == KeyIds.UiFullscreen) return ToggleFullscreenForFocus();
 
             Control? focus = Control.FromHandle(GhostShell.Win32.GetFocus());
             if (focus == null) return false;          // a native dialog (file / color picker) has focus
@@ -3011,45 +3053,76 @@ namespace GhostShell
             bool inViewport = IsInViewport(focus);
             bool sceneFocus = inViewport || IsInTree(focus);
 
-            // Single-letter viewport tools: only when the viewport itself is the active control
-            bool viewportOnly = faceKey || gridKey || colKey || paintKey || brushDown || brushUp || focusKey || foliKey;
-            // Scene edits: viewport or hierarchy only (not the content browser, palette, etc.)
-            bool sceneKey = isDelete || ctrlD || ctrlF || copy || paste || renameKey;
+            if (act.Scope == KeyScope.Viewport && !inViewport) return false;
+            if (act.Scope == KeyScope.Scene && !sceneFocus) return false;
+            if (act.EditOnly && GhostEngine.GhostEngine_GetPlayState() != 0) return false;   // while playing these keys belong to the game
 
-            if (viewportOnly && !inViewport) return false;
-            if (sceneKey && !sceneFocus) return false;
-            if ((viewportOnly || renameKey) && GhostEngine.GhostEngine_GetPlayState() != 0)
-                return false;                                 // while playing these keys belong to the game
-
-            if (brushDown || brushUp)                         // [ and ]: brush size while paint mode is on (hold to repeat)
+            if (id == KeyIds.LandBrushDown || id == KeyIds.LandBrushUp)       // brush size (hold to repeat)
             {
-                if (GhostFoliageModel.AdjustRadius(brushUp ? 1.15f : 0.87f)) return true;    // NEW: foliage first
+                bool up = id == KeyIds.LandBrushUp;
+                if (GhostFoliageModel.AdjustRadius(up ? 1.15f : 0.87f)) return true;
                 if (GhostEngine.GhostEngine_GetPaintMode() == 0) return false;
                 GhostEngine.GhostEngine_GetPaintSettings(out GhostPaintInfo bp);
-                bp.radius *= brushUp ? 1.15f : 0.87f;
+                bp.radius *= up ? 1.15f : 0.87f;
                 GhostEngine.GhostEngine_SetPaintSettings(ref bp);
                 return true;
             }
             if (repeat) return true;
 
             int sel = GhostEngine.GhostEngine_GetSelected();
-            if (undo) { DoUndo(); return true; }
-            if (redo) { DoRedo(); return true; }
-            if (paste) { DoPaste(); return true; }
-            if (gridKey) { ToggleGrid(); return true; }
-            if (faceKey) { GhostEngine.GhostEngine_SetFaceMode(GhostEngine.GhostEngine_GetFaceMode() == 0 ? 1 : 0); return true; }
-            if (colKey) { GhostEngine.GhostEngine_SetColliderMode(GhostEngine.GhostEngine_GetColliderMode() == 0 ? 1 : 0); return true; }
-            if (paintKey) { GhostEngine.GhostEngine_SetPaintMode(GhostEngine.GhostEngine_GetPaintMode() == 0 ? 1 : 0); return true; }
-            if (foliKey) { GhostFoliageModel.PaintMode = !GhostFoliageModel.PaintMode; return true; }
-            if (isFour) { ToggleVisible(); return true; }
+            switch (id)
+            {
+                case KeyIds.EditUndo: DoUndo(); return true;
+                case KeyIds.EditRedo:
+                case KeyIds.EditRedoAlt: DoRedo(); return true;
+                case KeyIds.EditPaste: DoPaste(); return true;
+                case KeyIds.ViewGrid: ToggleGrid(); return true;
+                case KeyIds.ToolFaceMode: GhostEngine.GhostEngine_SetFaceMode(GhostEngine.GhostEngine_GetFaceMode() == 0 ? 1 : 0); return true;
+                case KeyIds.ToolColliderMode: GhostEngine.GhostEngine_SetColliderMode(GhostEngine.GhostEngine_GetColliderMode() == 0 ? 1 : 0); return true;
+                case KeyIds.LandPaint: GhostEngine.GhostEngine_SetPaintMode(GhostEngine.GhostEngine_GetPaintMode() == 0 ? 1 : 0); return true;
+                case KeyIds.FoliPaint: GhostFoliageModel.PaintMode = !GhostFoliageModel.PaintMode; return true;
+                case KeyIds.UiToggle: ToggleVisible(); return true;
+                case KeyIds.ToolSelect: SetTool(0); return true;
+                case KeyIds.ToolMove: SetTool(1); return true;
+                case KeyIds.ToolRotate: SetTool(2); return true;
+                case KeyIds.ToolScale: SetTool(3); return true;
+                case KeyIds.ToolDimension: SetTool(4); return true;
+                case KeyIds.ToolSpace: ToggleSpace(); return true;
+                case KeyIds.ToolSnap: ToggleSnap(); return true;
+            }
+
             if (sel == 0) return false;
-            if (isDelete) { DoDelete(); return true; }
-            if (ctrlD) { DoDuplicate(); return true; }
-            if (ctrlF) { _form.BeginInvoke(new Action(() => ArrayDuplicate(sel))); return true; }
-            if (copy) { DoCopy(); return true; }
-            if (focusKey) { DoFocus(); return true; }
-            if (renameKey) { _form.BeginInvoke(new Action(RenameSelected)); return true; }
+            switch (id)
+            {
+                case KeyIds.EditDelete: DoDelete(); return true;
+                case KeyIds.EditDuplicate: DoDuplicate(); return true;
+                case KeyIds.EditArray: _form.BeginInvoke(new Action(() => ArrayDuplicate(sel))); return true;
+                case KeyIds.EditCopy: DoCopy(); return true;
+                case KeyIds.ViewFocus: DoFocus(); return true;
+                case KeyIds.EditRename: _form.BeginInvoke(new Action(RenameSelected)); return true;
+            }
             return false;
+        }
+
+        private static void SetTool(int tool)
+        {
+            GhostEngine.GhostEngine_GetViewSettings(out GhostViewSettings v);
+            v.tool = tool;
+            GhostEngine.GhostEngine_SetViewSettings(ref v);
+        }
+
+        private static void ToggleSpace()
+        {
+            GhostEngine.GhostEngine_GetViewSettings(out GhostViewSettings v);
+            v.space = v.space == 0 ? 1 : 0;
+            GhostEngine.GhostEngine_SetViewSettings(ref v);
+        }
+
+        private static void ToggleSnap()
+        {
+            GhostEngine.GhostEngine_GetGizmoSettings(out GhostGizmoSettings g);
+            g.snap = g.snap != 0 ? 0 : 1;
+            GhostEngine.GhostEngine_SetGizmoSettings(ref g);
         }
 
         private bool IsInViewport(Control? c)
@@ -3119,9 +3192,9 @@ namespace GhostShell
 
             protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
             {
-                if (keyData == Keys.F11) { _exit(); return true; }
+                if (keyData == Keys.F11 || GhostKeyBinds.Normalize(keyData) == GhostKeyBinds.Get(KeyIds.UiFullscreen)) { _exit(); return true; }
                 // the menu's Ctrl+S belongs to the main form, so the editor saves itself here
-                if (keyData == (Keys.Control | Keys.S) && _save != null) { _save(); return true; }
+                if (GhostKeyBinds.Normalize(keyData) == GhostKeyBinds.Get(KeyIds.FileSaveScene) && _save != null) { _save(); return true; }
                 return base.ProcessCmdKey(ref msg, keyData);
             }
 
@@ -3229,15 +3302,16 @@ namespace GhostShell
         private ContextMenuStrip BuildContextMenu()
         {
             var m = new ContextMenuStrip { BackColor = Bg2, ForeColor = Fg, ShowImageMargin = false };
-            m.Items.Add("Rename...    F2", null, (s, e) => RenameSelected());
-            m.Items.Add("Jump camera here    Z", null, (s, e) => DoFocus());
+            string K(string id) { string t = GhostKeyBinds.Text(id); return t.Length > 0 ? "    " + t : ""; }
+            m.Items.Add("Rename..." + K(KeyIds.EditRename), null, (s, e) => RenameSelected());
+            m.Items.Add("Jump camera here" + K(KeyIds.ViewFocus), null, (s, e) => DoFocus());
             m.Items.Add(new ToolStripSeparator());
-            m.Items.Add("Copy    Ctrl+C", null, (s, e) => DoCopy());
-            m.Items.Add("Paste    Ctrl+V", null, (s, e) => DoPaste());
-            m.Items.Add("Duplicate    Ctrl+D", null, (s, e) => DoDuplicate());
-            m.Items.Add("Array Duplicate...    Ctrl+F", null, (s, e) => { int id = GhostEngine.GhostEngine_GetSelected(); if (id != 0) ArrayDuplicate(id); });
+            m.Items.Add("Copy" + K(KeyIds.EditCopy), null, (s, e) => DoCopy());
+            m.Items.Add("Paste" + K(KeyIds.EditPaste), null, (s, e) => DoPaste());
+            m.Items.Add("Duplicate" + K(KeyIds.EditDuplicate), null, (s, e) => DoDuplicate());
+            m.Items.Add("Array Duplicate..." + K(KeyIds.EditArray), null, (s, e) => { int id = GhostEngine.GhostEngine_GetSelected(); if (id != 0) ArrayDuplicate(id); });
             m.Items.Add(new ToolStripSeparator());
-            m.Items.Add("Delete    Del", null, (s, e) => DoDelete());
+            m.Items.Add("Delete" + K(KeyIds.EditDelete), null, (s, e) => DoDelete());
             return m;
         }
 
@@ -3246,27 +3320,29 @@ namespace GhostShell
             ToolStrip? strip = _form.MainMenuStrip;
             if (strip == null) return;
             var menu = new ToolStripMenuItem("Edit");
-            ToolStripMenuItem Add(string text, string keys, Action a)
+            ToolStripMenuItem Add(string text, string keyId, Action a)
             {
-                var it = new ToolStripMenuItem(text) { ShortcutKeyDisplayString = keys };   // display only: the key handler does the work
+                var it = new ToolStripMenuItem(text) { ShortcutKeyDisplayString = GhostKeyBinds.Text(keyId), Tag = keyId };   // display only: the key handler does the work
                 it.Click += (s, e) => a();
                 menu.DropDownItems.Add(it);
                 return it;
             }
-            var undo = Add("Undo", "Ctrl+Z", DoUndo);
-            var redo = Add("Redo", "Ctrl+Y", DoRedo);
+            var undo = Add("Undo", KeyIds.EditUndo, DoUndo);
+            var redo = Add("Redo", KeyIds.EditRedo, DoRedo);
             menu.DropDownItems.Add(new ToolStripSeparator());
-            var copy = Add("Copy", "Ctrl+C", DoCopy);
-            var paste = Add("Paste", "Ctrl+V", DoPaste);
-            var dup = Add("Duplicate", "Ctrl+D", DoDuplicate);
-            var arr = Add("Array Duplicate...", "Ctrl+F", () => { int id = GhostEngine.GhostEngine_GetSelected(); if (id != 0) ArrayDuplicate(id); });
+            var copy = Add("Copy", KeyIds.EditCopy, DoCopy);
+            var paste = Add("Paste", KeyIds.EditPaste, DoPaste);
+            var dup = Add("Duplicate", KeyIds.EditDuplicate, DoDuplicate);
+            var arr = Add("Array Duplicate...", KeyIds.EditArray, () => { int id = GhostEngine.GhostEngine_GetSelected(); if (id != 0) ArrayDuplicate(id); });
             menu.DropDownItems.Add(new ToolStripSeparator());
-            var ren = Add("Rename...", "F2", RenameSelected);
-            var jump = Add("Jump Camera To Selection", "Z", DoFocus);
-            var del = Add("Delete", "Del", DoDelete);
+            var ren = Add("Rename...", KeyIds.EditRename, RenameSelected);
+            var jump = Add("Jump Camera To Selection", KeyIds.ViewFocus, DoFocus);
+            var del = Add("Delete", KeyIds.EditDelete, DoDelete);
 
             menu.DropDownOpening += (s, e) =>
             {
+                foreach (ToolStripItem ti in menu.DropDownItems)
+                    if (ti is ToolStripMenuItem mi && mi.Tag is string kid) mi.ShortcutKeyDisplayString = GhostKeyBinds.Text(kid);
                 bool ed = GhostEngine.GhostEngine_GetPlayState() == 0;
                 bool has = ed && GhostEngine.GhostEngine_GetSelected() != 0;
                 undo.Enabled = ed && GhostEngine.GhostEngine_UndoCount() > 0;
@@ -3381,6 +3457,8 @@ namespace GhostShell
             _dockParticles = new PanelDock("ParticleEditor", "Particle Editor", _particles, ToolAreas | DockAreas.Document);
             _foliage = new GhostFoliageEditor();
             _dockFoliage = new PanelDock("FoliagePanel", "Foliage", _foliage, ToolAreas | DockAreas.Document);
+            _stats = new GhostStatsPanel();
+            _dockStats = new PanelDock("StatsPanel", "Profiler", _stats, ToolAreas | DockAreas.Document);
             _form.Controls.Add(_dock);
             _dock.BringToFront();                    // the dock fills whatever the menu strip leaves
             _form.MainMenuStrip?.SendToBack();
@@ -3402,6 +3480,7 @@ namespace GhostShell
             "AudioMixer" => _dockMixer,
             "ParticleEditor" => _dockParticles,
             "FoliagePanel" => _dockFoliage,
+            "StatsPanel" => _dockStats,
             _ => null!,
         };
 
@@ -3474,9 +3553,14 @@ namespace GhostShell
             if (_dockMixer.DockPanel != null) _dockMixer.DockPanel = null!;
             if (_dockParticles.DockPanel != null) _dockParticles.DockPanel = null!;
             if (_dockFoliage.DockPanel != null) _dockFoliage.DockPanel = null!;
+            if (_dockStats.DockPanel != null) _dockStats.DockPanel = null!;
             ApplyDefaultLayout();
         }
-
+        public void OpenStatsPanel()
+        {
+            if (_dockStats.DockState == DockState.Unknown) _dockStats.Show(_dock, DockState.DockBottom);
+            else _dockStats.Show(_dock);
+        }
         public void OpenFoliagePanel()
         {
             if (_dockFoliage.DockState == DockState.Unknown)
@@ -3611,8 +3695,10 @@ namespace GhostShell
             fxItem.Click += (s, e) => OpenParticleEditor();
             var folItem = new ToolStripMenuItem("Foliage Panel");
             folItem.Click += (s, e) => OpenFoliagePanel();
+            var profItem = new ToolStripMenuItem("Profiler");
+            profItem.Click += (s, e) => OpenStatsPanel();
+            menu.DropDownItems.Add(profItem);
             menu.DropDownItems.Add(folItem);
-
             menu.DropDownItems.Add(fxItem);
             fsMenu.DropDownItems.AddRange(new ToolStripItem[] { fsUi, fsAnim, fsMix });
             menu.DropDownItems.Add(fsMenu);
@@ -3623,6 +3709,8 @@ namespace GhostShell
 
             menu.DropDownOpening += (s, e) =>
             {
+                string fk = GhostKeyBinds.Text(KeyIds.UiFullscreen);
+                fsUi.ShortcutKeyDisplayString = fsAnim.ShortcutKeyDisplayString = fsMix.ShortcutKeyDisplayString = fk;
                 viewportItem.Checked = _dockViewport.DockPanel != null && !_dockViewport.IsHidden;
 
                 foreach (PanelDock d in _tools)
@@ -3643,6 +3731,7 @@ namespace GhostShell
                 mixItem.Checked = IsShown(_dockMixer);
                 fxItem.Checked = IsShown(_dockParticles);
                 folItem.Checked = IsShown(_dockFoliage);
+                profItem.Checked = IsShown(_dockStats);
             };
 
             int at = strip.Items.Count;                                   // before Help

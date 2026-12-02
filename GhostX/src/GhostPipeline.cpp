@@ -2001,6 +2001,12 @@ void GhostDrawMesh(IGhostRHI* rhi, GhostPipeline* p, int meshId, unsigned int sl
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->IASetVertexBuffers(0, 1, &m.vbView);
     cmd->IASetIndexBuffer(&m.ibView);
+ 
+    {
+        const unsigned int ic = indexCount ? indexCount : m.indexCount; GhostDrawStats& st = GhostDrawStats_Cur();
+        st.draws++; st.tris += ic / 3; st.catDraws[st.cat & 7]++; st.catTris[st.cat & 7] += ic / 3;
+    }
+
     cmd->DrawIndexedInstanced(indexCount ? indexCount : m.indexCount, 1, firstIndex, 0, 0);
 }
 
@@ -2410,6 +2416,10 @@ void GhostShadowDraw(IGhostRHI* rhi, GhostPipeline* p, int meshId, unsigned int 
 
     cmd->IASetVertexBuffers(0, 1, &m.vbView);
     cmd->IASetIndexBuffer(&m.ibView);
+ 
+
+    { const unsigned int ic = indexCount ? indexCount : m.indexCount; GhostDrawStats& st = GhostDrawStats_Cur(); st.shadowDraws++; st.shadowTris += ic / 3; }
+  
     cmd->DrawIndexedInstanced(indexCount ? indexCount : m.indexCount, 1, firstIndex, 0, 0);
 }
 // Back to a readable texture, and restore the viewport the main pass expects
@@ -2630,6 +2640,12 @@ void GhostDrawMeshInstanced(IGhostRHI* rhi, GhostPipeline* p, int meshId, unsign
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->IASetVertexBuffers(0, 2, vbs);
     cmd->IASetIndexBuffer(&m.ibView);
+
+    {
+        const unsigned int ic = indexCount ? indexCount : m.indexCount; GhostDrawStats& st = GhostDrawStats_Cur();
+        st.instDraws++; st.instTris += (ic / 3) * instanceCount; st.catDraws[st.cat & 7]++; st.catTris[st.cat & 7] += (ic / 3) * instanceCount;
+    }
+
     cmd->DrawIndexedInstanced(indexCount ? indexCount : m.indexCount, instanceCount, firstIndex, 0, 0);
 }
 
@@ -2649,5 +2665,7 @@ void GhostShadowDrawInstanced(IGhostRHI* rhi, GhostPipeline* p, int meshId, unsi
     D3D12_VERTEX_BUFFER_VIEW vbs[2] = { m.vbView, inst.view };
     cmd->IASetVertexBuffers(0, 2, vbs);
     cmd->IASetIndexBuffer(&m.ibView);
+ 
+    { const unsigned int ic = indexCount ? indexCount : m.indexCount; GhostDrawStats& st = GhostDrawStats_Cur(); st.shadowDraws++; st.shadowTris += (ic / 3) * instanceCount; }
     cmd->DrawIndexedInstanced(indexCount ? indexCount : m.indexCount, instanceCount, firstIndex, 0, 0);
 }

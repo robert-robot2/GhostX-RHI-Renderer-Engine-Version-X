@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Drawing;
 using System.Windows.Forms;
+using System.Collections.Generic;
 
 namespace GhostShell
 {
@@ -49,6 +50,11 @@ namespace GhostShell
         public event EventHandler? OnSetStartScene;
         public event EventHandler? OnGamepad;
         public event EventHandler? OnCleanAssets;
+        public event EventHandler? OnEditorKeyBinds;
+        public event EventHandler? OnGameKeyBinds;          // Phase 2
+
+        private readonly List<(ToolStripMenuItem item, string id)> _bound = new();     // real shortcuts
+        private readonly List<(ToolStripMenuItem item, string id)> _shown = new();     // display text only
 
         private ToolStripMenuItem _recentMenu = null!;
 
@@ -57,7 +63,19 @@ namespace GhostShell
             _menuBgColor = menuBgColor;
             _menuTextColor = menuTextColor;
         }
+        private ToolStripMenuItem Bind(ToolStripMenuItem item, string id) { _bound.Add((item, id)); return item; }
+        private ToolStripMenuItem Show(ToolStripMenuItem item, string id) { _shown.Add((item, id)); return item; }
 
+        public void RefreshShortcuts()
+        {
+            foreach (var (item, id) in _bound)
+            {
+                Keys k = GhostKeyBinds.Get(id);
+                try { item.ShortcutKeys = GhostKeyBinds.IsValidMenuShortcut(k) ? k : Keys.None; }
+                catch { item.ShortcutKeys = Keys.None; }
+            }
+            foreach (var (item, id) in _shown) item.ShortcutKeyDisplayString = GhostKeyBinds.Text(id);
+        }
         // -------------------------------------------------------
         // Build and attach the MenuStrip to the form
         // -------------------------------------------------------
@@ -72,24 +90,19 @@ namespace GhostShell
 
             // ---- File ----
             var fileMenu = new ToolStripMenuItem("File");
-            var newScene = MakeItem("New Scene", (s, e) => OnNewScene?.Invoke(s, e));
-            newScene.ShortcutKeys = Keys.Control | Keys.N;
-            var openScene = MakeItem("Open Scene...", (s, e) => OnOpenScene?.Invoke(s, e));
-            openScene.ShortcutKeys = Keys.Control | Keys.O;
-            var saveScene = MakeItem("Save Scene", (s, e) => OnSaveScene?.Invoke(s, e));
-            saveScene.ShortcutKeys = Keys.Control | Keys.S;
-            var saveSceneAs = MakeItem("Save Scene As...", (s, e) => OnSaveSceneAs?.Invoke(s, e));
-            saveSceneAs.ShortcutKeys = Keys.Control | Keys.Shift | Keys.S;
+            var newScene = Bind(MakeItem("New Scene", (s, e) => OnNewScene?.Invoke(s, e)), KeyIds.FileNewScene);
+            var openScene = Bind(MakeItem("Open Scene...", (s, e) => OnOpenScene?.Invoke(s, e)), KeyIds.FileOpenScene);
+            var saveScene = Bind(MakeItem("Save Scene", (s, e) => OnSaveScene?.Invoke(s, e)), KeyIds.FileSaveScene);
+            var saveSceneAs = Bind(MakeItem("Save Scene As...", (s, e) => OnSaveSceneAs?.Invoke(s, e)), KeyIds.FileSaveSceneAs);
             fileMenu.DropDownItems.Add(new ToolStripSeparator());
-            var saveProject = MakeItem("Save Project", (s, e) => OnSaveProject?.Invoke(s, e));
-            saveProject.ShortcutKeys = Keys.Control | Keys.Alt | Keys.S;
+            var saveProject = Bind(MakeItem("Save Project", (s, e) => OnSaveProject?.Invoke(s, e)), KeyIds.FileSaveProject);
             fileMenu.DropDownItems.Add(saveProject);
             fileMenu.DropDownItems.Add(MakeItem("Save Project As...", (s, e) => OnSaveProjectAs?.Invoke(s, e)));
             fileMenu.DropDownItems.Add(MakeItem("Set Current Scene as Start Scene", (s, e) => OnSetStartScene?.Invoke(s, e)));
-            var newProject = MakeItem("New Project...", (s, e) => OnNewProject?.Invoke(s, e));
-            newProject.ShortcutKeys = Keys.Control | Keys.Shift | Keys.N;
-            var openProject = MakeItem("Open Project...", (s, e) => OnOpenProject?.Invoke(s, e));
-            openProject.ShortcutKeys = Keys.Control | Keys.Shift | Keys.O;
+            var newProject = Bind(MakeItem("New Project...", (s, e) => OnNewProject?.Invoke(s, e)), KeyIds.FileNewProject);
+            var openProject = Bind(MakeItem("Open Project...", (s, e) => OnOpenProject?.Invoke(s, e)), KeyIds.FileOpenProject);
+
+
 
             _recentMenu = new ToolStripMenuItem("Recent Projects");
             _recentMenu.DropDownItems.Add(new ToolStripMenuItem("(none)") { Enabled = false });
@@ -127,17 +140,19 @@ namespace GhostShell
             settingsMenu.DropDownItems.Add(MakeItem("Set Visual Studio Solution...", (s, e) => OnSetSolution?.Invoke(s, e)));
             settingsMenu.DropDownItems.Add(MakeItem("Gamepad...", (s, e) => OnGamepad?.Invoke(s, e)));
             settingsMenu.DropDownItems.Add(MakeItem("Clean Stale Textures (reload scene)...", (s, e) => OnCleanAssets?.Invoke(s, e)));
+            settingsMenu.DropDownItems.Add(new ToolStripSeparator());
+            var keyMenu = new ToolStripMenuItem("Key Binds");
+            keyMenu.DropDownItems.Add(MakeItem("Editor Controls...", (s, e) => OnEditorKeyBinds?.Invoke(s, e)));
+            keyMenu.DropDownItems.Add(MakeItem("Game Controls...", (s, e) => OnGameKeyBinds?.Invoke(s, e)));
+            settingsMenu.DropDownItems.Add(keyMenu);
             // ---- View ----
             var viewMenu = new ToolStripMenuItem("View");
-            viewMenu.DropDownItems.Add(MakeItem("Toggle Engine UI  (4)", (s, e) => OnToggleEditorUI?.Invoke(s, e)));
+            viewMenu.DropDownItems.Add(Show(MakeItem("Toggle Engine UI", (s, e) => OnToggleEditorUI?.Invoke(s, e)), KeyIds.UiToggle));
             // ---- Play ----
             var playMenu = new ToolStripMenuItem("Play");
-            var play = MakeItem("Play", (s, e) => OnPlay?.Invoke(s, e));
-            play.ShortcutKeys = Keys.Control | Keys.P;
-            var pause = MakeItem("Pause / Resume", (s, e) => OnPause?.Invoke(s, e));
-            pause.ShortcutKeys = Keys.Control | Keys.Shift | Keys.P;
-            var stop = MakeItem("Stop", (s, e) => OnStop?.Invoke(s, e));
-            stop.ShortcutKeys = Keys.Shift | Keys.F5;
+            var play = Bind(MakeItem("Play", (s, e) => OnPlay?.Invoke(s, e)), KeyIds.PlayPlay);
+            var pause = Bind(MakeItem("Pause / Resume", (s, e) => OnPause?.Invoke(s, e)), KeyIds.PlayPause);
+            var stop = Bind(MakeItem("Stop", (s, e) => OnStop?.Invoke(s, e)), KeyIds.PlayStop);
             playMenu.DropDownItems.Add(play);
             playMenu.DropDownItems.Add(pause);
             playMenu.DropDownItems.Add(stop);
@@ -159,7 +174,11 @@ namespace GhostShell
 
             form.Controls.Add(_menuStrip);
             form.MainMenuStrip = _menuStrip;
+            RefreshShortcuts();
+            GhostKeyBinds.Changed += RefreshShortcuts;
         }
+
+
 
         // -------------------------------------------------------
         // Live color update (called when user picks new colors)

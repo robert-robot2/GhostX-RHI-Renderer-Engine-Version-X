@@ -269,7 +269,7 @@ static bool CameraUserInput()
     if (fabsf(md[0]) > 0.5f || fabsf(md[1]) > 0.5f) return true;
     if (G->KeyDown(VK_RBUTTON)) return true;
     if (G->PadConnected() && (fabsf(G->PadAxis(GHOST_PAD_AXIS_RX)) > 0.1f || fabsf(G->PadAxis(GHOST_PAD_AXIS_RY)) > 0.1f)) return true;
-    if (!S.orbit && (G->KeyDown('Q') || G->KeyDown('E'))) return true;
+    if (!S.orbit && (Bind_Down(ACT_CAM_LEFT) || Bind_Down(ACT_CAM_RIGHT))) return true;
     return false;
 }
 
@@ -294,8 +294,8 @@ static void Camera_Update(float dt)
         return;
     }
     if (g_camFocus) Camera_Focus(dt, S.camYaw, g_camPitch);
-    if (G->KeyDown('Q')) S.camYaw -= Cfg::CamTurnSpeed * dt;
-    if (G->KeyDown('E')) S.camYaw += Cfg::CamTurnSpeed * dt;
+    if (Bind_Down(ACT_CAM_LEFT))  S.camYaw -= Cfg::CamTurnSpeed * dt;
+    if (Bind_Down(ACT_CAM_RIGHT)) S.camYaw += Cfg::CamTurnSpeed * dt;
 
     float p[3];
     if (!G->GetPosition(S.player, p)) return;
@@ -384,16 +384,18 @@ static void Hud()
 
     char nm[ACT_COUNT][24];
     for (int i = 0; i < ACT_COUNT; i++) Bind_Name(i, nm[i], sizeof nm[i]);
-    char pn[ACT_COUNT][16];
-    for (int i = 0; i < ACT_COUNT; i++) Pad_Name(i, pn[i], sizeof pn[i]);
+    char pn[ACT_PLAYER_COUNT][16];
+    for (int i = 0; i < ACT_PLAYER_COUNT; i++) Pad_Name(i, pn[i], sizeof pn[i]);
+    char tail[96];
+    if (S.orbit) snprintf(tail, sizeof tail, "Right-drag orbit    Wheel zoom    %s options", nm[ACT_PAUSE]);
+    else         snprintf(tail, sizeof tail, "%s/%s camera    %s options", nm[ACT_CAM_LEFT], nm[ACT_CAM_RIGHT], nm[ACT_PAUSE]);
     char hint[256];
     if (G->PadActive())
         snprintf(hint, sizeof hint, "Left stick move    %s run    %s jump    %s attack    L1 pipe    Right stick camera    Start options",
             pn[ACT_SPRINT], pn[ACT_JUMP], pn[ACT_ATTACK]);
     else
         snprintf(hint, sizeof hint, "%s %s %s %s move    %s run    %s jump    %s attack    %s",
-            nm[ACT_FORWARD], nm[ACT_LEFT], nm[ACT_BACK], nm[ACT_RIGHT], nm[ACT_SPRINT], nm[ACT_JUMP], nm[ACT_ATTACK],
-            S.orbit ? "Right-drag orbit    Wheel zoom    F10 options" : "Q/E camera    F10 options");
+            nm[ACT_FORWARD], nm[ACT_LEFT], nm[ACT_BACK], nm[ACT_RIGHT], nm[ACT_SPRINT], nm[ACT_JUMP], nm[ACT_ATTACK], tail);
     G->UISetText(g_ui, "HintText", hint);
     G->UISetText(g_ui, "Character", S.character == 1 ? "Luigi" : "Mario");
 
@@ -634,13 +636,13 @@ GHOST_GAME_EXPORT void GhostGame_Update(float dt)
 {
     if (!S.player) { S.error = "No object with Role = Player in this scene"; Hud(); return; }
     Music_Update();
-    if (G->KeyPressed(VK_F10))
+    if (Bind_Pressed(ACT_PAUSE))                  
     {
         if (S.mode == MODE_PLAY && !S.complete && !S.onPole) S.mode = MODE_OPTIONS;
         else if (S.mode == MODE_OPTIONS) S.mode = MODE_PLAY;
     }
     if (Screens_Update()) { Camera_Update(dt); return; }
-    if (S.mode == MODE_PLAY && !S.complete && !S.onPole && !S.bossCut && G->KeyPressed('Z'))
+    if (S.mode == MODE_PLAY && !S.complete && !S.onPole && !S.bossCut && Bind_Pressed(ACT_CAM_RESET))  
     {
         float cur = fmodf(S.camYaw, 360.0f);
         if (cur > 180.0f) cur -= 360.0f;

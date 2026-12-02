@@ -165,6 +165,15 @@ struct GhostMeshCPU
     unsigned int Index(unsigned int i) const { return idx32 ? idx32[i] : idx16[i]; }
 };
 
+enum GhostDrawCat { GDC_OBJECT = 0, GDC_LAND, GDC_PARTICLE, GDC_TRANSLUCENT, GDC_FOLIAGE, GDC_COUNT };
+struct GhostDrawStats
+{
+    unsigned int draws = 0, tris = 0, shadowDraws = 0, shadowTris = 0, instDraws = 0, instTris = 0;
+    unsigned int cat = 0, catDraws[8] = {}, catTris[8] = {};
+};
+inline GhostDrawStats& GhostDrawStats_Cur() { static GhostDrawStats s; return s; }
+
+
 constexpr unsigned int GHOST_OVERLAY_MAX_VERTS = 120000;
 
 struct GhostPipeline

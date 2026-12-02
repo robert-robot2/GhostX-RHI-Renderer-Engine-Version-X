@@ -217,6 +217,10 @@ extern "C" {
         int   (*IsTerrain)(int id);                                          // 1 if the object is a Tile Map
         int   (*GetTerrainHeight)(int id, float worldX, float worldZ, float* outWorldY);   // 0 = outside the grid / not a floor map
 
+        // ---- project files ----
+// Absolute path of a project-relative file (the file need not exist). 1 = ok.
+        int   (*ResolvePath)(const char* projectRelativePath, char* outAbsolute, int bufSize);
+
     } GhostGameAPI;
 
     // A game module must export:

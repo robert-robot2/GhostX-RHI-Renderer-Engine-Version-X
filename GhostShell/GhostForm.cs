@@ -4,6 +4,7 @@ using System.Reflection.Metadata;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using static System.Net.Mime.MediaTypeNames;
+using static System.Windows.Forms.VisualStyles.VisualStyleElement;
 using Application = System.Windows.Forms.Application;
 
 namespace GhostShell
@@ -241,7 +242,10 @@ namespace GhostShell
 
             _menuBuilder.OnAbout += OnAbout;
             _menuBuilder.OnVersion += OnVersion;
+            // check placement
             _menuBuilder.OnGamepad += (s, e) => GhostPadDialog.Open(this);
+            _menuBuilder.OnEditorKeyBinds += (s, e) => GhostKeyBindDialog.ShowEditor(this);
+            _menuBuilder.OnGameKeyBinds += (s, e) => GhostGameKeyDialog.Open(this);
             // ---- Engine editor panels (must come after the menu strip exists) ----
             _editor = new GhostEditorUI(this, _renderPanel);
             _editor.Build();
@@ -374,6 +378,8 @@ namespace GhostShell
                 GhostPadDialog.ApplySaved();
                 GhostAudioMixer.ApplySaved();
                 GhostVideo.ApplyStartup();
+                // check placement
+                GhostKeyBinds.PushToEngine();
                 _viewBar?.ApplyStartup();
                 GhostSceneFile.MarkClean();
                 GhostSplash.Step(GhostPlayer.IsPlayer ? "Loading game" : "Warming up");
@@ -446,7 +452,8 @@ namespace GhostShell
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             if (GhostPlayer.IsPlayer && keyData == Keys.Escape) { Close(); return true; }
-            if (_engineReady && (keyData == Keys.F11 || keyData == (Keys.Alt | Keys.Enter)))
+            Keys chord = GhostKeyBinds.Normalize(keyData);
+            if (_engineReady && (chord == GhostKeyBinds.Get(KeyIds.WinFullscreen) || keyData == (Keys.Alt | Keys.Enter)))
             {
                 GhostEngine.GhostEngine_GetVideoSettings(out GhostVideoSettings v);
                 v.displayMode = v.displayMode == 0 ? 2 : 0;

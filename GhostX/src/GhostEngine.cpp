@@ -41,6 +41,8 @@
 #include <utility>
 #include <cctype>
 #include <functional>
+#include <unordered_map>
+#include <cstdarg>
 
 static_assert(sizeof(GhostVolumeInfo::p) == sizeof(GhostVolume::p), "GhostVolumeInfo::p must match GHOST_VOL_PARAMS (also update the C# struct)");
 
@@ -61,12 +63,17 @@ static int        g_fxaaQuality = 1;
 static GhostPost  g_post;
 static GhostProbeSys g_probe;
 static GhostGpuProf g_prof;
+static GhostObjProf g_objProf;
 static GhostShafts g_shafts;
 static unsigned int g_frameNo = 0;                          // advances once per Tick (animates the fog dithering under TAA)
 static GhostWorldCfg   g_world;
 static GhostWorldStats g_wstats;
 struct ProbeRt { int slot = -1; unsigned int sig = 0; float stable = 0.0f, timer = 0.0f; bool dirty = true, request = false, seen = false; };
 static std::map<int, ProbeRt> g_probeRt;                   // key = volume id
+
+// ---------------- frame stats ----------------
+static_assert(GP_COUNT == 12, "GhostFrameStatsInfo::seg must match GP_COUNT");
+static int g_shadowCulled = 0;
 
 // ---- Camera culling overrides (Scene Settings > Camera Culling). Saved per machine ----
 struct GhostCullCfg
@@ -283,8 +290,8 @@ static std::vector<float> g_boneScratch;
 static int g_colorModeWanted = 0;     // 0 SDR, 1 HDR10, 2 scRGB (set before Init)
 static int g_scenePrecise = 0;        // 1 = RGBA16F scene even in SDR
 static int g_shadowDebug = 0;
-static int EffCascades() { const int cap = (g_world.lightQuality & 3) + 1; return g_scene.shadowCascades < cap ? g_scene.shadowCascades : cap; }   // Lighting Quality caps cascades: 1 / 2 / 3 / 4
-
+static int QL(int v) { return v < 0 ? 0 : (v > 3 ? 3 : v); }   // quality level 0..3
+static int EffCascades() { const int cap = QL(g_world.shadowQuality) + 1; return g_scene.shadowCascades < cap ? g_scene.shadowCascades : cap; }
 
 static void FreeSkinInstance(int objectId)
 {
@@ -626,6 +633,7 @@ int GhostEngine_Init(HWND hwnd, unsigned int width, unsigned int height)
     LoadNote("Step", "Light shafts");
     GhostShafts_Init(g_rhi, g_shafts);
     GhostProf_Init(g_rhi, g_prof);
+    GhostObjProf_Init(g_rhi, g_objProf, g_prof.freq);
     LoadNote("Step", "Audio");
     GhostAudio_Init();
     if (GhostAudioBank_Count() == 0) GhostAudioBank_Load(g_projectRoot);
@@ -787,11 +795,13 @@ static float GhostFlicker_Level(const GhostFlickerLayer& f, float t, int lightId
 }
 
 // ---- Quality presets (Scene Settings > Quality): 0 low, 1 medium, 2 high, 3 ultra = no limits ----
-static int   EffMaxLights() { static const int k[4] = { 4, 8, 12, 16 }; return k[g_world.lightQuality & 3]; }
-static int   EffShadowFilter(int f) { const int c = g_world.lightQuality & 3; return f > c ? c : f; }
-static int   EffShadowRes() { static const int k[4] = { 512, 1024, 2048, 4096 }; const int c = k[g_world.lightQuality & 3]; return g_scene.shadowRes > c ? c : g_scene.shadowRes; }
-static int   EffProbeResCap() { static const int k[4] = { 0, 1, 2, 2 }; return k[g_world.reflQuality & 3]; }
-static float EffProbeIntervalMul() { static const float k[4] = { 4.0f, 2.0f, 1.0f, 1.0f }; return k[g_world.reflQuality & 3]; }
+static int   EffMaxLights() { static const int k[4] = { 4, 8, 12, 16 }; return k[QL(g_world.lightQuality)]; }
+static int   EffShadowFilter(int f) { const int c = QL(g_world.shadowQuality); return f > c ? c : f; }
+static int   EffShadowRes() { static const int k[4] = { 512, 1024, 2048, 4096 }; const int c = k[QL(g_world.shadowQuality)]; return g_scene.shadowRes > c ? c : g_scene.shadowRes; }
+static int   EffProbeResCap() { static const int k[4] = { 0, 1, 2, 2 }; return k[QL(g_world.reflQuality)]; }
+static float EffProbeIntervalMul() { static const float k[4] = { 4.0f, 2.0f, 1.0f, 1.0f }; return k[QL(g_world.reflQuality)]; }
+static float QScale(int level) { static const float k[4] = { 0.5f, 0.75f, 1.0f, 1.0f }; return k[QL(level)]; }
+static int   EffFogSteps(int s) { const int v = (int)((float)s * QScale(g_world.shaftQuality) + 0.5f); return v < 8 ? 8 : v; }
 static int   AnisoIndex() { const int a = g_world.aniso; return a >= 16 ? 4 : (a >= 8 ? 3 : (a >= 4 ? 2 : (a >= 2 ? 1 : 0))); }
 
 static void BuildSceneCB(const GhostScene& s, GhostSceneCB& out, float timeSec)
@@ -1710,7 +1720,13 @@ static bool ObjectPassesCull(const GhostObject& o, const GhostFrustum& fr, const
     }
     return GhostFrustum_Sphere(fr, o.position, r);
 }
-
+// Side planes only: casters outside the depth range of a shadow map still shade the view
+static bool ShadowSphereVisible(const GhostFrustum& f, const GhostVec3& c, float r)
+{
+    for (int i = 0; i < 4; i++)
+        if (f.p[i][0] * c.x + f.p[i][1] * c.y + f.p[i][2] * c.z + f.p[i][3] < -r) return false;
+    return true;
+}
 
 
 static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const GhostVec3& forward, unsigned int rw, unsigned int rh,
@@ -1840,6 +1856,7 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
     {
         const GhostLight* light; int slice; float vp[16]; float posFar[4]; float mode;
         bool cull = false; GhostVec3 c = { 0, 0, 0 }, lr = { 1, 0, 0 }, lu = { 0, 1, 0 }; float R = 0.0f;     // cascade box: casters outside it are skipped
+        GhostFrustum fr;
     };
     static std::vector<Job> jobs;
     jobs.clear();
@@ -1851,6 +1868,7 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
             memcpy(j.vp, vpm.m, 16 * sizeof(float));
             j.posFar[0] = pos.x; j.posFar[1] = pos.y; j.posFar[2] = pos.z; j.posFar[3] = farW;
             memcpy(cb.shadowVP[slice], vpm.m, 16 * sizeof(float));
+            GhostFrustum_FromVP(j.fr, vpm);
             jobs.push_back(j);
         };
 
@@ -1972,34 +1990,47 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
         }
         next += need;
     }
-    if (tanHalfY > 0.0f) { g_wstats.shadowSlices = next; g_wstats.shadowLightsOff = lightsOff; }
+    if (tanHalfY > 0.0f) { g_wstats.shadowSlices = g_wstats.shadowDraws = g_wstats.shadowLightsOff = 0; g_shadowCulled = 0; }
     if (jobs.empty()) return;
 
     cb.shadowGlobal[0] = g_scene.shadowStrength;
     cb.shadowGlobal[2] = ((fit || cascUsed) && g_scene.shadowFilterLod) ? g_scene.shadowDistance * g_scene.shadowFilterLodFrac : 0.0f;
+
+    GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_SHADOW_SETUP);
     GhostShadowBegin(g_rhi, g_pipeline);
     for (const Job& j : jobs)
     {
+        GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_SHADOW_SETUP);
         GhostShadowSlice(g_rhi, g_pipeline, j.slice, j.vp, j.posFar, j.mode);
+        const GhostVec3 lpos(j.posFar[0], j.posFar[1], j.posFar[2]);
         for (const Caster& c : casters)
         {
             if (!ShadowEligible(*c.o, *j.light)) continue;
-            if (j.cull)                                                // the caster's bounding sphere must overlap this cascade's box
+            if (g_world.shadowCull)
+            {
+                if (!ShadowSphereVisible(j.fr, c.o->position, c.radius)) { g_shadowCulled++; continue; }
+                if (j.mode > 0.5f && (c.o->position - lpos).Length() - c.radius > j.posFar[3]) { g_shadowCulled++; continue; }   // beyond the light's range
+            }
+            if (j.cull)
             {
                 const GhostVec3 dlt = c.o->position - j.c;
                 if (fabsf(dlt.Dot(j.lr)) > j.R + c.radius || fabsf(dlt.Dot(j.lu)) > j.R + c.radius) continue;
             }
+            GhostObjProf_Mark(g_rhi, g_objProf, c.o->id, PK_SHADOW_OBJ);
             GhostShadowDraw(g_rhi, g_pipeline, DrawMeshOf(*c.o), c.slot, c.tex, c.first, c.count);
             g_wstats.shadowDraws++;
         }
         for (const FoliShadowCaster& fc : foliCasters)
             if (FoliShadowEligible(*fc.layer, *j.light))
             {
+                GhostObjProf_Mark(g_rhi, g_objProf, fc.layer->id, PK_SHADOW_FOLIAGE);
                 GhostShadowDrawInstanced(g_rhi, g_pipeline, fc.meshId, fc.slot, fc.tex, fc.gpu->buf, fc.gpu->count, fc.first, fc.count);
                 g_wstats.shadowDraws++;
             }
     }
+    GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_OTHER);
     GhostShadowEnd(g_rhi, g_pipeline, rw, rh);
+
 }
 
 
@@ -2899,6 +2930,517 @@ static void OverlayCullSpheres(const GhostMat4& view, const GhostMat4& proj, con
     }
 }
 
+// ============================================================
+//  Stats: frame counters, per-object stats, hints (Profiler Phase 3a)
+// ============================================================
+static_assert(GP_COUNT == 12, "GhostFrameStatsInfo::seg must match GP_COUNT");
+
+static GhostStatsSettings g_statsCfg = { 0, 0, 0, 0 };
+static GhostDrawStats     g_frameDraws;                 // main view draw counters of the last finished frame
+
+
+
+// ---- mesh topology (cached per mesh) ----
+struct MeshTopo { unsigned int verts = 0, welded = 0, tris = 0, edges = 0, quads = 0, triLeft = 0; };
+
+static MeshTopo AnalyzeMesh(int meshId)
+{
+    static std::map<int, MeshTopo> cache;
+    MeshTopo t;
+    GhostMeshCPU cpu;
+    if (!GhostGetMeshCPU(g_pipeline, meshId, &cpu) || !cpu.verts || cpu.indexCount < 3) return t;
+    t.verts = cpu.vertexCount;
+    t.tris = cpu.indexCount / 3;
+    auto hit = cache.find(meshId);
+    if (hit != cache.end() && hit->second.verts == t.verts && hit->second.tris == t.tris) return hit->second;
+
+    // 1. weld vertices at the same position (a cube has 24 vertices but 8 corners)
+    std::vector<unsigned int> weld(cpu.vertexCount);
+    {
+        std::unordered_map<unsigned long long, unsigned int> pos;
+        pos.reserve(cpu.vertexCount);
+        auto q = [](float f) { return (unsigned long long)((long long)floorf(f * 1000.0f + 0.5f) & 0x1FFFFF); };
+        for (unsigned int i = 0; i < cpu.vertexCount; i++)
+        {
+            const GhostVertex& v = cpu.verts[i];
+            const unsigned long long key = q(v.x) | (q(v.y) << 21) | (q(v.z) << 42);
+            weld[i] = pos.emplace(key, (unsigned int)pos.size()).first->second;
+        }
+        t.welded = (unsigned int)pos.size();
+    }
+
+    // 2. edges + triangle normals
+    struct EdgeUse { int a = -1, b = -1; };
+    std::unordered_map<unsigned long long, EdgeUse> edges;
+    edges.reserve((size_t)t.tris * 2);
+    std::vector<GhostVec3> nrm(t.tris);
+    std::vector<unsigned int> w3((size_t)t.tris * 3);
+    for (unsigned int i = 0; i < t.tris; i++)
+    {
+        unsigned int vi[3];
+        for (int k = 0; k < 3; k++)
+        {
+            vi[k] = cpu.Index(i * 3 + (unsigned int)k);
+            if (vi[k] >= cpu.vertexCount) vi[k] = 0;
+            w3[(size_t)i * 3 + k] = weld[vi[k]];
+        }
+        const GhostVertex& a = cpu.verts[vi[0]]; const GhostVertex& b = cpu.verts[vi[1]]; const GhostVertex& c = cpu.verts[vi[2]];
+        GhostVec3 n = GhostVec3(b.x - a.x, b.y - a.y, b.z - a.z).Cross(GhostVec3(c.x - a.x, c.y - a.y, c.z - a.z));
+        const float len = n.Length();
+        nrm[i] = len > 1e-12f ? n * (1.0f / len) : GhostVec3(0, 0, 0);
+        for (int k = 0; k < 3; k++)
+        {
+            const unsigned int u = w3[(size_t)i * 3 + k], v = w3[(size_t)i * 3 + (k + 1) % 3];
+            if (u == v) continue;
+            const unsigned long long key = ((unsigned long long)(u < v ? u : v) << 32) | (u < v ? v : u);
+            EdgeUse& e = edges[key];
+            if (e.a < 0) e.a = (int)i; else if (e.b < 0 && e.a != (int)i) e.b = (int)i;
+        }
+    }
+    t.edges = (unsigned int)edges.size();
+
+    // 3. quads = coplanar triangle pairs that share an edge (greedy)
+    std::vector<char> used(t.tris, 0);
+    for (unsigned int i = 0; i < t.tris; i++)
+    {
+        if (used[i]) continue;
+        for (int k = 0; k < 3; k++)
+        {
+            const unsigned int u = w3[(size_t)i * 3 + k], v = w3[(size_t)i * 3 + (k + 1) % 3];
+            if (u == v) continue;
+            const unsigned long long key = ((unsigned long long)(u < v ? u : v) << 32) | (u < v ? v : u);
+            auto it = edges.find(key);
+            if (it == edges.end()) continue;
+            const int other = (it->second.a == (int)i) ? it->second.b : it->second.a;
+            if (other < 0 || other == (int)i || used[(size_t)other]) continue;
+            if (nrm[i].Dot(nrm[(size_t)other]) < 0.9999f) continue;
+            used[i] = used[(size_t)other] = 1;
+            t.quads++;
+            break;
+        }
+    }
+    t.triLeft = t.tris - t.quads * 2;
+    cache[meshId] = t;
+    return t;
+}
+
+static bool BuildObjectStats(int id, GhostObjectStatsInfo& s)
+{
+    memset(&s, 0, sizeof s);
+    const GhostObject* po = FindObject(id);
+    if (!po) return false;
+    const GhostObject& o = *po;
+    s.valid = 1; s.lod = -1;
+    const bool tile = o.tileMap.enabled;
+    s.kind = tile ? 2 : (o.meshId == GHOST_MESH_QUAD ? 1 : (g_skinByMesh.count(o.meshId) ? 3 : 0));
+
+    // ---- geometry ----
+    if (tile)
+    {
+        const GhostTileMap& t = o.tileMap;
+        const int sub = GhostTileMap_EffSub(t.gridX, t.gridY, t.subdiv);
+        const unsigned int nx = (unsigned int)(t.gridX * sub), ny = (unsigned int)(t.gridY * sub);
+        s.vertices = s.weldedVertices = (nx + 1) * (ny + 1);
+        s.quads = nx * ny;  s.triangles = nx * ny * 2;
+        s.edges = nx * (ny + 1) + ny * (nx + 1) + nx * ny;
+        auto it = g_tileInst.find(id);
+        if (it != g_tileInst.end() && it->second.slot >= 0) s.lod = it->second.lodCur;
+    }
+    else
+    {
+        const MeshTopo m = AnalyzeMesh(o.meshId);
+        s.vertices = m.verts; s.weldedVertices = m.welded; s.triangles = m.tris;
+        s.edges = m.edges; s.quads = m.quads; s.looseTris = m.triLeft;
+    }
+    s.drawCalls = GhostObject_DrawRuns(o);
+
+    // ---- materials ----
+    std::set<int> tex;
+    const int n = GhostObject_FaceCount(o);
+    s.materialSlots = n;
+    for (int f = 0; f < n && f < GHOST_MAX_FACES; f++)
+    {
+        const GhostMaterial& m = o.faces[f];
+        if (m.textureId > 0) tex.insert(m.textureId);
+        for (int k = 0; k < GHOST_MAP_COUNT; k++)
+            if (m.maps[k].textureId > 0) { tex.insert(m.maps[k].textureId); s.mapsUsed++; }
+        if (m.alphaMode == 2) s.translucentSlots++;
+        if (m.alphaMode == 1) s.maskedSlots++;
+        if (m.sssAmount > 0.001f || m.sssTransmission > 0.001f) s.sssSlots++;
+        if (fabsf(m.wpoSway) > 0.0001f || m.maps[GHOST_MAP_WPO].textureId > 0) s.wpoSlots++;
+        if (fabsf(m.anisotropy) > 0.001f) s.anisoSlots++;
+        if (m.maps[GHOST_MAP_NORMAL].textureId > 0) s.normalMapSlots++;
+        if (m.emissiveStrength > 0.001f && (m.emissive[0] + m.emissive[1] + m.emissive[2]) > 0.003f) s.emissiveSlots++;
+    }
+    if (s.kind == 1 && o.sprite.textureId > 0) tex.insert(o.sprite.textureId);
+    double bytes = 0.0;
+    for (int t : tex)
+        if (t >= 0 && t < (int)g_scene.textures.size())
+            bytes += (double)g_scene.textures[(size_t)t].width * (double)g_scene.textures[(size_t)t].height * 4.0 * (4.0 / 3.0);
+    s.texturesUsed = (int)tex.size();
+    s.textureMB = (float)(bytes / (1024.0 * 1024.0));
+
+    // ---- bounds, distance, screen coverage ----
+    const GhostVec3 mn = GhostObject_Min(o), mx = GhostObject_Max(o);
+    const GhostVec3 ctr(o.position.x + (mn.x + mx.x) * 0.5f * o.scale.x,
+        o.position.y + (mn.y + mx.y) * 0.5f * o.scale.y,
+        o.position.z + (mn.z + mx.z) * 0.5f * o.scale.z);
+    const float ex = fabsf((mx.x - mn.x) * o.scale.x), ey = fabsf((mx.y - mn.y) * o.scale.y), ez = fabsf((mx.z - mn.z) * o.scale.z);
+    const float rad = 0.5f * sqrtf(ex * ex + ey * ey + ez * ez);
+    s.distance = (ctr - g_mainEye).Length();
+    if (g_haveCam && g_mainRW > 0 && g_mainRH > 0 && s.distance > 0.01f)
+    {
+        const float pxR = rad * g_proj.m[1][1] / s.distance * (float)g_mainRH * 0.5f;
+        const float pct = 3.14159265f * pxR * pxR / ((float)g_mainRW * (float)g_mainRH) * 100.0f;
+        s.screenPct = pct > 100.0f ? 100.0f : pct;
+    }
+    s.drawDistance = o.drawDistance > 0.0f ? o.drawDistance : g_world.objDrawDist;
+
+    // ---- lights + shadows ----
+    s.castsShadows = (o.shadowMode != 0) ? 1 : 0;
+    s.receivesShadows = o.receiveShadows ? 1 : 0;
+    s.hasCollider = o.collider ? 1 : 0;
+    const int maxL = EffMaxLights();
+    for (size_t i = 0; i < g_scene.lights.size() && (int)i < maxL; i++)
+    {
+        const GhostLight& l = g_scene.lights[i];
+        if (l.type != GhostLightType::Directional && (ctr - l.position).Length() - rad > l.range) continue;
+        s.lightsAffecting++;
+        if (!g_scene.shadowsEnabled || !l.castShadows || l.celestialFade <= 0.002f) continue;
+        s.recvShadowLights++;
+        if (ShadowEligible(o, l))
+        {
+            s.castShadowLights++;
+            s.shadowMapDraws += (l.type == GhostLightType::Directional) ? EffCascades() : (l.type == GhostLightType::Spot ? 1 : 6);
+        }
+    }
+    return true;
+}
+
+static void BuildObjectHints(const GhostObjectStatsInfo& s, std::string& out)
+{
+    out.clear();
+    char b[200];
+    auto add = [&](const char* t) { if (!out.empty()) out += '\n'; out += t; };
+
+    if (s.shadowMapDraws > 0)
+    {
+        const double k = (double)s.shadowMapDraws * (double)s.triangles / 1000.0;
+        if (k >= 20.0) { snprintf(b, sizeof b, "Shadows: ~%.0fk tris/frame into shadow maps (%d draws). Cast Shadows: one light or Off", k, s.shadowMapDraws); add(b); }
+    }
+    if (s.receivesShadows && s.recvShadowLights > 0 && s.screenPct > 12.0f)
+    {
+        snprintf(b, sizeof b, "Receive Shadows on %.0f%% of screen x %d shadow lights. Try Shadow Quality lower, or Receive off", s.screenPct, s.recvShadowLights); add(b);
+    }
+    if (s.lightsAffecting >= 6)
+    {
+        snprintf(b, sizeof b, "%d lights reach this object; every pixel loops them all. Lower Max Lights or light Range", s.lightsAffecting); add(b);
+    }
+    if (s.translucentSlots > 0)
+    {
+        snprintf(b, sizeof b, "%d translucent slot(s): blended, sorted, no depth write = overdraw. Use Masked if you can", s.translucentSlots); add(b);
+    }
+    if (s.maskedSlots > 0 && s.shadowMapDraws > 0)
+        add("Masked material samples its texture in every shadow draw too");
+    if (s.sssSlots > 0 && s.lightsAffecting >= 2)
+        add("Subsurface transmission reads the shadow map per light. Keep Transmission 0 unless needed");
+    if (s.anisoSlots > 0 && s.lightsAffecting >= 3)
+        add("Anisotropic specular runs per light. Set Anisotropy 0 on slots that don't need it");
+    if (s.wpoSlots > 0)
+        add("World Position Offset runs in the vertex shader and enlarges the cull radius");
+    if (s.drawCalls >= 8)
+    {
+        snprintf(b, sizeof b, "%d draw calls: slots with identical settings merge. Give matching slots the same material", s.drawCalls); add(b);
+    }
+    if (s.triangles > 50000 && s.screenPct < 2.0f)
+    {
+        snprintf(b, sizeof b, "%uk tris covering <2%% of screen: needs a lower-poly model or a Draw Distance", s.triangles / 1000); add(b);
+    }
+    if (s.triangles > 10000 && s.drawDistance <= 0.0f && s.distance > 60.0f)
+        add("Far away with no Draw Distance: set Details > Rendering > Draw Distance");
+    if (s.textureMB > 64.0f)
+    {
+        snprintf(b, sizeof b, "Textures use ~%.0f MB. Use Material > Resize or a lower Texture Quality", s.textureMB); add(b);
+    }
+    if (s.mapsUsed >= 8)
+    {
+        snprintf(b, sizeof b, "%d extra texture maps sampled per pixel. Drop maps you can't see", s.mapsUsed); add(b);
+    }
+    if (s.kind == 2 && s.quads > 100000)
+    {
+        snprintf(b, sizeof b, "Terrain has %uk quads per cell. Lower Detail (subdiv) or raise the LOD distances", s.quads / 1000); add(b);
+    }
+    if (out.empty()) add("No obvious cost drivers for this object");
+}
+
+
+static void FillFrameStats(GhostFrameStatsInfo& o)
+{
+    memset(&o, 0, sizeof o);
+    o.gpuValid = g_prof.valid ? 1 : 0;
+    o.gpuMs = g_prof.total; o.cpuRecordMs = g_prof.cpuMs; o.fps = g_fps;
+    for (int i = 0; i < GP_COUNT; i++) o.seg[i] = g_prof.seg[i];
+    o.drawCalls = (int)g_frameDraws.draws;         o.triangles = (int)g_frameDraws.tris;
+    o.instDraws = (int)g_frameDraws.instDraws;     o.instTris = (int)g_frameDraws.instTris;
+    o.shadowDraws = (int)g_frameDraws.shadowDraws; o.shadowTris = (int)g_frameDraws.shadowTris;
+    o.objects = (int)g_scene.objects.size();
+    o.lights = (int)g_scene.lights.size();
+    o.lightsActive = o.lights < EffMaxLights() ? o.lights : EffMaxLights();
+    o.shadowSlices = g_wstats.shadowSlices; o.shadowLightsOff = g_wstats.shadowLightsOff;
+    o.objectsCulled = g_wstats.objectsCulled; o.objectsDistCulled = g_wstats.objectsDistCulled; o.objectsOccluded = g_wstats.objectsOccluded;
+    o.cells = g_wstats.cells; o.cellsResident = g_wstats.resident; o.cellsDrawn = g_wstats.cellsDrawn; o.landTris = g_wstats.trisDrawn;
+    double bytes = 0.0;
+    for (const GhostTextureInfo& t : g_scene.textures)
+    {
+        if (t.name == "[Free]") continue;
+        o.textures++;
+        bytes += (double)t.width * (double)t.height * 4.0 * (4.0 / 3.0);
+    }
+    o.textureMB = (float)(bytes / (1024.0 * 1024.0));
+    o.renderW = g_mainRW; o.renderH = g_mainRH;
+    o.renderScale = g_wstats.renderScale > 0.0f ? g_wstats.renderScale : 1.0f;
+    o.foliageInstances = (int)GhostFoliage_TotalInstances(); o.foliageInstancesDrawn = g_foliDrawnInst;
+    for (int i = 0; i < GDC_COUNT; i++) { o.catDraws[i] = (int)g_frameDraws.catDraws[i]; o.catTris[i] = (int)g_frameDraws.catTris[i]; }
+    o.shadowCulled = g_shadowCulled;
+    o.objProfValid = g_objProf.valid ? 1 : 0;
+    for (int i = 0; i < PK_COUNT; i++) o.bucketMs[i] = g_objProf.bucket[i];
+}
+
+// ---------------- per-object GPU times (Step 4 fills g_objProf) ----------------
+static void BuildObjectTimes(std::vector<GhostObjTimeInfo>& v)
+{
+    v.clear();
+    for (const auto& kv : g_objProf.acc)
+    {
+        const GhostObject* o = FindObject(kv.first);
+        if (!o) continue;
+        GhostObjTimeInfo t = {};
+        t.id = o->id;
+        t.drawMs = kv.second.obj; t.shadowMs = kv.second.shadow; t.totalMs = t.drawMs + t.shadowMs;
+        t.slots = GhostObject_DrawRuns(*o);
+        if (o->tileMap.enabled)
+        {
+            const GhostTileMap& m = o->tileMap;
+            const int sub = GhostTileMap_EffSub(m.gridX, m.gridY, m.subdiv);
+            t.isLand = 1; t.kind = 2;
+            t.tris = (unsigned int)(m.gridX * sub) * (unsigned int)(m.gridY * sub) * 2u;
+        }
+        else
+        {
+            t.kind = o->meshId == GHOST_MESH_QUAD ? 1 : (g_skinByMesh.count(o->meshId) ? 3 : 0);
+            if (const GhostMeshInfo* mi = GhostMesh_Info(o->meshId)) t.tris = mi->triangleCount;
+        }
+        v.push_back(t);
+    }
+    std::sort(v.begin(), v.end(), [](const GhostObjTimeInfo& a, const GhostObjTimeInfo& b) { return a.totalMs > b.totalMs; });
+}
+
+// ---------------- the scrollable stats panel ----------------
+struct StatLine { std::string t; int k; };               // k: 0 text, 1 header, 2 warning
+static int   g_statsScroll = 0, g_statsLines = 0, g_statsVisible = 0;
+static float g_statsX = 10.0f, g_statsY = 50.0f, g_statsW = 0.0f, g_statsH = 0.0f;
+
+static bool StatsOn() { return g_statsCfg.showScene || g_statsCfg.showObject || g_statsCfg.showHints || g_statsCfg.profObjects; }
+
+static void SAdd(std::vector<StatLine>& v, int k, const char* fmt, ...)
+{
+    char b[320]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    v.push_back({ b, k });
+}
+
+static void SWrap(std::vector<StatLine>& v, int k, const std::string& text, float maxW, float sz)
+{
+    std::string line = " ";
+    size_t p = 0;
+    while (p < text.size())
+    {
+        size_t e = text.find(' ', p);
+        if (e == std::string::npos) e = text.size();
+        const std::string w = text.substr(p, e - p);
+        const std::string t = line + (line.size() > 1 ? " " : "") + w;
+        if (line.size() > 1 && GhostText_Measure(g_font, sz, t.c_str()) > maxW) { v.push_back({ line, k }); line = "   " + w; }
+        else line = t;
+        p = e + 1;
+    }
+    if (line.size() > 1) v.push_back({ line, k });
+}
+
+static void OvScreenLine(float x0, float y0, float x1, float y1, const float* c, float w)   // a line in render pixels
+{
+    GhostVec3 ro, rd;
+    const float dist = fmaxf(g_world.nearPlane * 3.0f, 1.0f);
+    if (!ScreenRay((int)x0, (int)y0, ro, rd)) return;
+    const GhostVec3 a = ro + rd * dist;
+    if (!ScreenRay((int)x1, (int)y1, ro, rd)) return;
+    g_ov.Line(a, ro + rd * dist, c, w, false);
+}
+
+// The mouse wheel scrolls the panel instead of dollying the camera while the cursor is over it
+static bool StatsWheel(int delta)
+{
+    if (!StatsOn() || !g_paintMouseIn || g_statsLines <= g_statsVisible) return false;
+    if (g_paintMX < 0 || g_paintMX > g_statsX + g_statsW + 24.0f || g_paintMY < g_statsY - 6.0f || g_paintMY > g_statsY + g_statsH) return false;
+    g_statsScroll -= (delta / 120) * 3;
+    return true;                                                     // clamped in OverlayStats
+}
+
+// Right column: FPS + profiler, stacked so lines can never overlap. Returns the widest line.
+static float OverlayRightBlock(unsigned int rw)
+{
+    if (!g_viewCfg.showFps) return 0.0f;
+    struct Ln { char t[220]; float c[4]; float sz; };
+    Ln ls[8]; int n = 0;
+    auto add = [&](float sz, const float* c, const char* s) { if (n >= 8) return; Ln& l = ls[n++]; strncpy_s(l.t, s, _TRUNCATE); memcpy(l.c, c, 16); l.sz = sz; };
+    char b[220];
+
+    const float fc[4] = { g_fps >= 55.0f ? 0.45f : 1.0f, g_fps >= 30.0f ? 0.95f : 0.35f, 0.35f, 1.0f };
+    snprintf(b, sizeof b, "%.0f FPS   %.1f ms", g_fps, g_fps > 0.0f ? 1000.0f / g_fps : 0.0f);
+    add(18.0f, fc, b);
+    if (g_prof.valid)
+    {
+        const float gc[4] = { 0.80f, 0.90f, 1.0f, 1.0f };
+        snprintf(b, sizeof b, "GPU %.1f ms   CPU record %.1f ms", g_prof.total, g_prof.cpuMs);                                   add(16.0f, gc, b);
+        snprintf(b, sizeof b, "clr %.1f  shadow %.1f  scene %.1f  msaa %.1f  ao/gi/fog %.1f", g_prof.seg[1], g_prof.seg[2], g_prof.seg[3], g_prof.seg[4], g_prof.seg[5]); add(16.0f, gc, b);
+        snprintf(b, sizeof b, "ssr %.1f  lens %.1f  ofx %.1f  bloom %.1f  tonemap %.1f  ui %.1f", g_prof.seg[6], g_prof.seg[7], g_prof.seg[8], g_prof.seg[9], g_prof.seg[10], g_prof.seg[11]); add(16.0f, gc, b);
+    }
+    if (g_wstats.cells > 0)
+    {
+        const float wc[4] = { 0.75f, 1.0f, 0.80f, 1.0f };
+        snprintf(b, sizeof b, "land: %d cells  %d/%d resident  %d drawn  load %.1f ms%s", g_wstats.cells, g_wstats.resident, (int)GHOST_MAX_TILEMAPS,
+            g_wstats.cellsDrawn, g_wstats.lastLoadMs, g_wstats.starved > 0 ? "  SLOTS FULL" : "");
+        add(16.0f, wc, b);
+    }
+    float y = 46.0f, maxw = 0.0f;
+    for (int i = 0; i < n; i++)
+    {
+        const float w = GhostText_Measure(g_font, ls[i].sz, ls[i].t);
+        g_ov.TextPx((float)rw - w - 14.0f, y, ls[i].sz, ls[i].t, ls[i].c);
+        y += ls[i].sz + 4.0f;
+        if (w > maxw) maxw = w;
+    }
+    return maxw + 14.0f;
+}
+
+static void OverlayStats(unsigned int rw, unsigned int rh, bool editing, float rightW)
+{
+    const float hd[4] = { 1.0f, 0.82f, 0.30f, 1.0f }, tx[4] = { 0.90f, 0.95f, 1.0f, 1.0f }, wn[4] = { 1.0f, 0.60f, 0.45f, 1.0f };
+    const float sz = 16.0f, st = 18.0f;
+    const float maxW = fmaxf((float)rw - rightW - 70.0f - g_statsX, 320.0f);
+    std::vector<StatLine> L; L.reserve(64);
+
+    if (g_statsCfg.showScene)
+    {
+        GhostFrameStatsInfo f; FillFrameStats(f);
+        SAdd(L, 1, "SCENE");
+        SAdd(L, 0, " draws %d  (%dk tris)", f.drawCalls, f.triangles / 1000);
+        SAdd(L, 0, "   objects %d (%dk)  land %d (%dk)  particles %d (%dk)", f.catDraws[GDC_OBJECT], f.catTris[GDC_OBJECT] / 1000, f.catDraws[GDC_LAND], f.catTris[GDC_LAND] / 1000, f.catDraws[GDC_PARTICLE], f.catTris[GDC_PARTICLE] / 1000);
+        SAdd(L, 0, "   translucent %d (%dk)  foliage %d (%dk)", f.catDraws[GDC_TRANSLUCENT], f.catTris[GDC_TRANSLUCENT] / 1000, f.catDraws[GDC_FOLIAGE], f.catTris[GDC_FOLIAGE] / 1000);
+        SAdd(L, 0, " shadow draws %d (%dk tris)  culled %d  maps %d", f.shadowDraws, f.shadowTris / 1000, f.shadowCulled, f.shadowSlices);
+        SAdd(L, 0, " objects %d   culled: frustum %d  dist %d  occl %d", f.objects, f.objectsCulled, f.objectsDistCulled, f.objectsOccluded);
+        SAdd(L, 0, " lights %d/%d", f.lightsActive, f.lights);
+        SAdd(L, 0, " land cells %d  resident %d  drawn %d  unique %dk tris", f.cells, f.cellsResident, f.cellsDrawn, f.landTris / 1000);
+        if (f.landTris > 0 && f.catTris[GDC_LAND] > f.landTris + f.landTris / 2)
+            SAdd(L, 2, "   land really drawn: %dk tris = %.1fx (each material layer redraws it)", f.catTris[GDC_LAND] / 1000, (float)f.catTris[GDC_LAND] / (float)f.landTris);
+        SAdd(L, 0, " textures %d (%.0f MB)  render %dx%d (%.0f%%)  foliage %d/%d", f.textures, f.textureMB, f.renderW, f.renderH, f.renderScale * 100.0f, f.foliageInstancesDrawn, f.foliageInstances);
+        L.push_back({ "", 0 });
+    }
+
+    if (g_statsCfg.profObjects)
+    {
+        SAdd(L, 1, "GPU BY WORK (ms; profiling adds overhead, compare numbers to each other)");
+        if (!g_objProf.valid) SAdd(L, 2, " waiting for the first frame...");
+        else
+        {
+            std::vector<GhostObjTimeInfo> v; BuildObjectTimes(v);
+            float land = 0.0f, obj = 0.0f;
+            for (const GhostObjTimeInfo& t : v) (t.isLand ? land : obj) += t.drawMs;
+            const float* k = g_objProf.bucket;
+            SAdd(L, 0, " shadows %.2f  sky %.2f  objects %.2f  land %.2f", k[PK_SHADOW_SETUP] + k[PK_SHADOW_OBJ] + k[PK_SHADOW_FOLIAGE], k[PK_SKY], obj, land);
+            SAdd(L, 0, " foliage %.2f  translucent %.2f  particles %.2f", k[PK_FOLIAGE], k[PK_TRANSLUCENT], k[PK_PARTICLES]);
+            SAdd(L, 1, "TOP OBJECTS");
+            for (int i = 0; i < (int)v.size() && i < 8; i++)
+            {
+                const GhostObject* o = FindObject(v[(size_t)i].id);
+                SAdd(L, 0, " %d. %.22s  %.2f ms  (draw %.2f, shadow %.2f)  %uk tris", i + 1, o ? o->name.c_str() : "?", v[(size_t)i].totalMs, v[(size_t)i].drawMs, v[(size_t)i].shadowMs, v[(size_t)i].tris / 1000);
+            }
+        }
+        L.push_back({ "", 0 });
+    }
+
+    GhostObject* so = editing ? FindObject(g_scene.selectedId) : nullptr;
+    GhostObjectStatsInfo s;
+    if (so && (g_statsCfg.showObject || g_statsCfg.showHints) && BuildObjectStats(so->id, s))
+    {
+        if (g_statsCfg.showObject)
+        {
+            SAdd(L, 1, "SELECTED: %.40s", so->name.c_str());
+            SAdd(L, 0, " verts %u (welded %u)  tris %u", s.vertices, s.weldedVertices, s.triangles);
+            SAdd(L, 0, " quads %u (+%u tris)  edges %u", s.quads, s.looseTris, s.edges);
+            SAdd(L, 0, " slots %d  draws %d  textures %d (%.1f MB)  maps %d", s.materialSlots, s.drawCalls, s.texturesUsed, s.textureMB, s.mapsUsed);
+            SAdd(L, 0, " lights %d  shadow lights %d  casts into %d  (up to %d shadow draws)", s.lightsAffecting, s.recvShadowLights, s.castShadowLights, s.shadowMapDraws);
+            SAdd(L, 0, " cast %s  receive %s  dist %.1f m  screen %.1f%%  draw dist %.0f", s.castsShadows ? "yes" : "no", s.receivesShadows ? "yes" : "no", s.distance, s.screenPct, s.drawDistance);
+            SAdd(L, 0, " translucent %d  masked %d  sss %d  wpo %d  aniso %d  normal %d  emissive %d", s.translucentSlots, s.maskedSlots, s.sssSlots, s.wpoSlots, s.anisoSlots, s.normalMapSlots, s.emissiveSlots);
+            if (g_statsCfg.profObjects)
+            {
+                auto it = g_objProf.acc.find(so->id);
+                if (it != g_objProf.acc.end()) SAdd(L, 0, " GPU: draw %.2f ms  shadow %.2f ms  total %.2f ms", it->second.obj, it->second.shadow, it->second.obj + it->second.shadow);
+                else SAdd(L, 0, " GPU: not drawn this frame (culled)");
+            }
+            L.push_back({ "", 0 });
+        }
+        if (g_statsCfg.showHints)
+        {
+            std::string h; BuildObjectHints(s, h);
+            SAdd(L, 1, "HINTS");
+            size_t p = 0;
+            while (p <= h.size()) { size_t e = h.find('\n', p); if (e == std::string::npos) e = h.size(); if (e > p) SWrap(L, 2, h.substr(p, e - p), maxW, sz); p = e + 1; }
+        }
+    }
+
+    // ---- layout: fixed panel, scrollable ----
+    g_statsLines = (int)L.size();
+    if (g_statsLines == 0) { g_statsVisible = 0; g_statsW = g_statsH = 0.0f; return; }
+    int maxVis = (int)(((float)rh - 150.0f - g_statsY) / st); maxVis = maxVis < 4 ? 4 : maxVis;
+    const int vis = maxVis < g_statsLines ? maxVis : g_statsLines;
+    const int maxScroll = g_statsLines - vis;
+    g_statsScroll = g_statsScroll < 0 ? 0 : (g_statsScroll > maxScroll ? maxScroll : g_statsScroll);
+    g_statsVisible = vis;
+    const bool scrolls = maxScroll > 0;
+
+    float w = 0.0f;
+    for (int i = 0; i < vis; i++)
+    {
+        std::string& t = L[(size_t)(g_statsScroll + i)].t;
+        while (t.size() > 6 && GhostText_Measure(g_font, sz, t.c_str()) > maxW) t.resize(t.size() - 1);      // never run into the right column
+        w = fmaxf(w, GhostText_Measure(g_font, sz, t.c_str()));
+    }
+    g_statsW = w; g_statsH = (float)vis * st + (scrolls ? st : 0.0f);
+
+    const float bg[4] = { 0.0f, 0.0f, 0.0f, 0.45f };                                                        // dim backing (remove these 2 lines if it looks odd)
+    OvScreenLine(g_statsX + w * 0.5f, g_statsY - 3.0f, g_statsX + w * 0.5f, g_statsY + g_statsH, bg, w + 14.0f);
+
+    float y = g_statsY;
+    for (int i = 0; i < vis; i++, y += st)
+    {
+        const StatLine& l = L[(size_t)(g_statsScroll + i)];
+        if (!l.t.empty()) g_ov.TextPx(g_statsX, y, sz, l.t.c_str(), l.k == 1 ? hd : (l.k == 2 ? wn : tx));
+    }
+    if (scrolls)
+    {
+        char ft[80];
+        snprintf(ft, sizeof ft, " wheel scrolls  %d-%d of %d", g_statsScroll + 1, g_statsScroll + vis, g_statsLines);
+        const float gr[4] = { 0.55f, 0.55f, 0.6f, 1.0f };
+        g_ov.TextPx(g_statsX, y, sz, ft, gr);
+        const float bx = g_statsX + w + 12.0f, track = (float)vis * st;
+        const float tr[4] = { 0.5f, 0.5f, 0.55f, 0.35f }, th[4] = { 1.0f, 0.82f, 0.30f, 0.9f };
+        OvScreenLine(bx, g_statsY, bx, g_statsY + track, tr, 5.0f);
+        const float thumb = fmaxf(track * (float)vis / (float)g_statsLines, 14.0f);
+        const float ty = g_statsY + (track - thumb) * (float)g_statsScroll / (float)maxScroll;
+        OvScreenLine(bx, ty, bx, ty + thumb, th, 5.0f);
+    }
+}
+
+
 static void DrawViewportOverlay(const GhostMat4& view, const GhostMat4& proj, const GhostVec3& eye,
     unsigned int rw, unsigned int rh, bool editing)
 {
@@ -2994,33 +3536,11 @@ static void DrawViewportOverlay(const GhostMat4& view, const GhostMat4& proj, co
 
     if (editing && g_paintMode) OverlayPaintBrush((int)rw, (int)rh);
     if (editing && GhostFoliage_Set().brush.active) OverlayFoliageBrush((int)rw, (int)rh);
+   
 
-    if (s.showFps)
     {
-        char t[48];
-        snprintf(t, sizeof t, "%.0f FPS   %.1f ms", g_fps, g_fps > 0.0f ? 1000.0f / g_fps : 0.0f);
-        const float col[4] = { g_fps >= 55.0f ? 0.45f : 1.0f, g_fps >= 30.0f ? 0.95f : 0.35f, 0.35f, 1.0f };
-        const float tw = GhostText_Measure(g_font, 18.0f, t);
-        g_ov.TextPx((float)rw - tw - 14.0f, 46.0f, 18.0f, t, col);
-        if (g_wstats.cells > 0)
-        {
-            const float wc[4] = { 0.75f, 1.0f, 0.80f, 1.0f };
-            char w[200];
-            snprintf(w, sizeof w, "land: %d cells  %d/%d resident  %d drawn  %dk tris  load %.1f ms%s",
-                g_wstats.cells, g_wstats.resident, (int)GHOST_MAX_TILEMAPS, g_wstats.cellsDrawn, g_wstats.trisDrawn / 1000,
-                g_wstats.lastLoadMs, g_wstats.starved > 0 ? "  SLOTS FULL" : "");
-            g_ov.TextPx((float)rw - GhostText_Measure(g_font, 16.0f, w) - 14.0f, 108.0f, 16.0f, w, wc);
-        }
-        if (g_prof.valid)
-        {
-            const float gc[4] = { 0.80f, 0.90f, 1.0f, 1.0f };
-            char a[96], b[160];
-            snprintf(a, sizeof a, "GPU %.1f ms   CPU record %.1f ms", g_prof.total, g_prof.cpuMs);
-            snprintf(b, sizeof b, "clr %.1f  shadow %.1f  scene %.1f  msaa %.1f  fx %.1f  tonemap %.1f  ui %.1f",
-                g_prof.seg[1], g_prof.seg[2], g_prof.seg[3], g_prof.seg[4], g_prof.seg[5], g_prof.seg[6], g_prof.seg[7]);
-            g_ov.TextPx((float)rw - GhostText_Measure(g_font, 16.0f, a) - 14.0f, 68.0f, 16.0f, a, gc);
-            g_ov.TextPx((float)rw - GhostText_Measure(g_font, 16.0f, b) - 14.0f, 88.0f, 16.0f, b, gc);
-        }
+        const float rightW = OverlayRightBlock(rw);
+        if (StatsOn()) OverlayStats(rw, rh, editing, rightW);
     }
 
     GhostOverlayBegin(g_pipeline);
@@ -3319,6 +3839,7 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
     bool drawObjects, bool overlays, bool preview, int soloId, unsigned int& slot)
 {
     const float d2r = GHOST_PI / 180.0f;
+    GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_SKY);
 
     for (const GhostModEntity& m : g_scene.mods)
     {
@@ -3367,7 +3888,7 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
             if (fadeEnd > 0.0f && d - r > fadeEnd) { g_wstats.objectsDistCulled++; continue; }
             if (occOn && d > g_world.occMinDist && OccludedByLandscape(eye, o.position, r)) { g_wstats.objectsOccluded++; continue; }
         }
-
+        GhostObjProf_Mark(g_rhi, g_objProf, o.id, PK_OBJ);
         const int       faceCount = GhostObject_DrawFaces(o);
         const GhostMat4 model = GhostObjectModel(o);
         const bool      selected = overlays && IsSelected(o.id);
@@ -3385,6 +3906,7 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
 
             const int layers = o.tileMap.layerCount > 0 ? o.tileMap.layerCount : 1;
             const int passes = (layers > 1 && T.splatA <= 0) ? 1 : layers;   // no weight map (yet): layer 0 only
+            GhostDrawStats_Cur().cat = GDC_LAND;
             const int meshSlot = DrawMeshOf(o);
             for (int L = 0; L < passes && slot < MAX_SCENE_OBJECTS; L++)
             {
@@ -3419,6 +3941,7 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
                     GhostDrawMesh(g_rhi, g_pipeline, meshSlot, slot, (unsigned int)m.textureId, r.first, r.count, false, L > 0);
                 slot++;
             }
+            GhostDrawStats_Cur().cat = GDC_OBJECT;
             continue;
         }
 
@@ -3497,12 +4020,17 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
     }
 
 
+    GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_FOLIAGE);
+    GhostDrawStats_Cur().cat = GDC_FOLIAGE;
     FoliageDraw(view, proj, eye, fr, cullOn, preview, slot);
     std::stable_sort(g_translucent.begin(), g_translucent.end(),
         [](const TransDraw& a, const TransDraw& b) { return a.dist2 > b.dist2; });
+    GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_TRANSLUCENT);
+    GhostDrawStats_Cur().cat = GDC_TRANSLUCENT;
     for (const TransDraw& t : g_translucent)
         GhostDrawMesh(g_rhi, g_pipeline, t.meshId, t.slot, t.tex, t.first, t.count, true);
-   
+    GhostDrawStats_Cur().cat = GDC_OBJECT;
+    GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_OTHER);
 }
 
 // ============================================================
@@ -3719,7 +4247,7 @@ static void FillFogCB(GhostSceneCB& cb, const GhostVec3& eye, const GhostVec3& f
     set4(cb.fogA, f.enabled ? 1.0f : 0.0f, f.density, f.heightBase, f.heightFalloff);
     set4(cb.fogB, lin(f.color[0]), lin(f.color[1]), lin(f.color[2]), f.brightness);
     set4(cb.fogC, f.startDistance, f.maxDistance, f.skyFog, f.anisotropy);
-    set4(cb.fogD, f.volLight ? 1.0f : 0.0f, f.followAmbient, (float)f.steps, animateNoise ? (float)(g_frameNo % 64u) * 5.588238f : 0.0f);
+    set4(cb.fogD, f.volLight ? 1.0f : 0.0f, f.followAmbient, (float)EffFogSteps(f.steps), animateNoise ? (float)(g_frameNo % 64u) * 5.588238f : 0.0f);
     const int envTex = (f.envTexture > 0 && f.envTexture < (int)g_scene.textures.size()) ? f.envTexture : 0;
     set4(cb.fogE, (float)f.envMode, f.envAmount, (float)envTex, f.envYaw * d2r);
     const int nTex = (f.noiseTexture > 0 && f.noiseTexture < (int)g_scene.textures.size()) ? f.noiseTexture : 0;
@@ -4016,15 +4544,13 @@ static int BuildOverlayJobs(int vp, const GhostVec3& eye, const GhostVec3& fwd, 
 // ============================================================
 static GhostPostSettings QualityPost(GhostPostSettings s)
 {
-    static const float kL[4] = { 0.5f, 0.75f, 1.0f, 1.0f }, kR[4] = { 0.5f, 0.75f, 1.0f, 1.0f };
-    const float lq = kL[g_world.lightQuality & 3], rq = kR[g_world.reflQuality & 3];
-    s.ssaoSamples = (int)((float)s.ssaoSamples * lq + 0.5f);
-    s.ssgiSamples = (int)((float)s.ssgiSamples * lq + 0.5f);
-    s.shaftSteps = (int)((float)s.shaftSteps * lq + 0.5f);
-    s.dofSamples = (int)((float)s.dofSamples * lq + 0.5f);
-    s.mbSamples = (int)((float)s.mbSamples * lq + 0.5f);
-    s.ssrSteps = (int)((float)s.ssrSteps * rq + 0.5f);
-    if ((g_world.lightQuality & 3) == 0) s.ssaoHalfRes = 1;
+    s.ssaoSamples = (int)((float)s.ssaoSamples * QScale(g_world.aoQuality) + 0.5f);
+    s.ssgiSamples = (int)((float)s.ssgiSamples * QScale(g_world.giQuality) + 0.5f);
+    s.shaftSteps = (int)((float)s.shaftSteps * QScale(g_world.shaftQuality) + 0.5f);
+    s.dofSamples = (int)((float)s.dofSamples * QScale(g_world.lensQuality) + 0.5f);
+    s.mbSamples = (int)((float)s.mbSamples * QScale(g_world.lensQuality) + 0.5f);
+    s.ssrSteps = (int)((float)s.ssrSteps * QScale(g_world.ssrQuality) + 0.5f);
+    if (QL(g_world.aoQuality) == 0) s.ssaoHalfRes = 1;
     GhostPostSettings_Clamp(s);
     return s;
 }
@@ -4102,6 +4628,7 @@ static void RenderViewport(int vp)
     if (w == 0 || h == 0) return;
 
     const bool  mainView = (vp == 0);
+    if (mainView && !preview) GhostDrawStats_Cur() = GhostDrawStats();      // count only the main view
     const bool overlays = mainView && g_playState == GhostPlayState::Editing;   // no icons or selection while playing
     const float d2r = GHOST_PI / 180.0f;
     const GhostColor clr = preview ? GhostColor{ 0.15f, 0.16f, 0.19f, 1.0f } : g_clearColor;
@@ -4209,6 +4736,7 @@ static void RenderViewport(int vp)
         g_rhi->BeginFrame(&clr, dsv);
     }
     GhostProf_Begin(g_prof, mainView && !preview);
+    GhostObjProf_Begin(g_objProf, mainView && !preview);
     GhostProf_Mark(g_rhi, g_prof, GP_BEGIN);
 
     // The scene itself draws into an HDR target: multisampled, TAA, or the plain 1x one
@@ -4241,8 +4769,10 @@ DrawSceneColor(view, proj, eye, true, overlays, preview, preview ? g_vp[vp].solo
 
 
     // ---- Particles: after opaque + translucent objects, before the editor icons ----
-    if (!preview)
-    {
+GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_PARTICLES);
+GhostDrawStats_Cur().cat = GDC_PARTICLE;
+if (!preview)
+{
         static std::vector<GhostParticleDraw> pdraws;
         GhostParticles_BuildDraws(eye, pdraws, GHOST_PFX_MAX_DRAWS);
         const GhostVec3 pUp = forward.Cross(right);
@@ -4266,7 +4796,9 @@ DrawSceneColor(view, proj, eye, true, overlays, preview, preview ? g_vp[vp].solo
             slot++;
         }
     }
-    GhostProf_Mark(g_rhi, g_prof, GP_SCENE);
+GhostDrawStats_Cur().cat = GDC_OBJECT;
+GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_OTHER);
+GhostProf_Mark(g_rhi, g_prof, GP_SCENE);
     if (!msaa) GhostProf_Mark(g_rhi, g_prof, GP_RESOLVE);
 
     // ---- End of the HDR scene: bring it down to the 1x HDR target ----
@@ -4362,10 +4894,13 @@ DrawSceneColor(view, proj, eye, true, overlays, preview, preview ? g_vp[vp].solo
             ID3D12Resource* ssrDep = taa ? g_taa.depth[vp].Get() : g_pipeline->depthBuffers[vp].Get();
             GhostPost_SSRCapture(g_rhi, g_post, vp, hdrRes, ssrDep, rw, rh, v12, p8);
         }
+        GhostProf_Mark(g_rhi, g_prof, GP_SSRCAP);
         // ---- Lens: depth of field, motion blur, sharpen (after the SSR capture, so reflections stay sharp; before the overlay filters) ----
         if (!preview && g_post.lensReady)
         {
-            const bool lDof = postFx.dofEnabled != 0, lMb = postFx.mbEnabled != 0, lSharp = postFx.sharpenEnabled != 0;
+            const bool lDof = postFx.dofEnabled && postFx.dofAmount > 0.001f;
+            const bool lMb = postFx.mbEnabled && postFx.mbStrength > 0.001f;
+            const bool lSharp = postFx.sharpenEnabled && postFx.sharpenAmount > 0.001f;
             if (lDof || lMb || lSharp)
             {
                 const float focus = lDof ? (mainView ? UpdateFocus(postFx, *cam, eye, forward)
@@ -4379,7 +4914,7 @@ DrawSceneColor(view, proj, eye, true, overlays, preview, preview ? g_vp[vp].solo
             }
             else GhostPost_LensTrack(g_post, vp, gf.vp);
         }
-
+        GhostProf_Mark(g_rhi, g_prof, GP_LENS);
         // ---- Overlay Filter FX: on the finished 1x image (after MSAA / TAA resolve), before bloom and the tone map ----
         if (!preview && g_post.fxReady)
         {
@@ -4393,9 +4928,11 @@ DrawSceneColor(view, proj, eye, true, overlays, preview, preview ? g_vp[vp].solo
                 GhostPost_ToSRV(g_rhi, g_post, vp);
             }
         }
+        GhostProf_Mark(g_rhi, g_prof, GP_OVERLAYFX);
         const GhostPostSettings postCfg = preview ? GhostPostSettings() : postFx;     // the preview window never blooms
         GhostPost_Exposure(g_rhi, g_post, vp, postCfg, g_lastDt);       // auto exposure meter (bloom and the tone map read it)
         GhostPost_Bloom(g_rhi, g_post, vp, rw, rh, postCfg);                                // HDR -> bloom chain (only if enabled)
+        GhostProf_Mark(g_rhi, g_prof, GP_BLOOM);             // NEW
         // ---- Tone map into the destination (offscreen image, or the window back buffer) ----
         D3D12_CPU_DESCRIPTOR_HANDLE destRTV;
         if (custom)
@@ -4493,11 +5030,13 @@ DrawSceneColor(view, proj, eye, true, overlays, preview, preview ? g_vp[vp].solo
     }
     g_pipeline->dsvOverrideActive = false;                      // never leak an override into the next viewport
     g_pipeline->rtvOverrideActive = false;
-
+    if (mainView && !preview) g_frameDraws = GhostDrawStats_Cur();
     GhostProf_Mark(g_rhi, g_prof, GP_END);
     GhostProf_Resolve(g_rhi, g_prof);
+    GhostObjProf_Resolve(g_rhi, g_objProf);
     g_rhi->EndFrame();
     GhostProf_Collect(g_prof);
+    GhostObjProf_Collect(g_objProf);
 }
 
 // ---- Orbit cameras ----

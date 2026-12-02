@@ -52,11 +52,19 @@ namespace GhostShell
         private readonly List<(ToolStripMenuItem item, Func<GhostPaintInfo, bool> on)> _marksP = new();
         private ToolStripMenuItem _paintModeItem = null!, _layerMenu = null!;
 
+        private readonly OverlayButton _statsBtn = new();
+        private readonly ContextMenuStrip _statsMenu = new();
+        private delegate void ChangeS(ref GhostStatsSettings s);
+        private readonly List<(ToolStripMenuItem item, Func<GhostStatsSettings, bool> on)> _marksS = new();
+
+        private readonly ToolStripMenuItem[] _toolItems = new ToolStripMenuItem[5];
+        private ToolStripMenuItem _folItem = null!, _sizeItem = null!;
+
         public GhostViewportBar(Control host)
         {
             _host = host;
             Color bg = Color.FromArgb(0x26, 0x26, 0x2A), fg = Color.FromArgb(0xF2, 0xF2, 0xF2);
-            foreach (ContextMenuStrip m in new[] { _toolMenu, _viewMenu, _paintMenu })
+            foreach (ContextMenuStrip m in new[] { _toolMenu, _viewMenu, _paintMenu,_statsMenu })
             {
                 m.Renderer = new GhostMenuRenderer(bg, fg);
                 m.ShowImageMargin = false;
@@ -69,12 +77,16 @@ namespace GhostShell
             BuildToolMenu();
             BuildViewMenu();
             BuildPaintMenu();
+            BuildStatsMenu();
+            _statsBtn.BringToFront();
             _toolBtn.Click += (s, e) => _toolMenu.Show(_toolBtn, new Point(0, _toolBtn.Height));
             _viewBtn.Click += (s, e) => _viewMenu.Show(_viewBtn, new Point(0, _viewBtn.Height));
             _paintBtn.Click += (s, e) => _paintMenu.Show(_paintBtn, new Point(0, _paintBtn.Height));
+            _statsBtn.Click += (s, e) => _statsMenu.Show(_statsBtn, new Point(0, _statsBtn.Height));
             host.Controls.Add(_toolBtn);
             host.Controls.Add(_viewBtn);
             host.Controls.Add(_paintBtn);
+            host.Controls.Add(_statsBtn);
             _toolBtn.BringToFront();
             _viewBtn.BringToFront();
             _paintBtn.BringToFront();
@@ -129,7 +141,8 @@ namespace GhostShell
         {
             _toolBtn.Location = new Point(10, 10);
             _paintBtn.Location = new Point(_toolBtn.Right + 8, 10);
-            _viewBtn.Location = new Point(Math.Max(_host.ClientSize.Width - _viewBtn.Width - 10, _paintBtn.Right + 8), 10);
+            _statsBtn.Location = new Point(_paintBtn.Right + 8, 10);
+            _viewBtn.Location = new Point(Math.Max(_host.ClientSize.Width - _viewBtn.Width - 10, _statsBtn.Right + 8), 10);
         }
 
         // ---------------- menus ----------------
@@ -273,14 +286,50 @@ namespace GhostShell
                 g.snap.ToString(I), g.moveStep.ToString("R", I), g.rotStep.ToString("R", I), g.scaleStep.ToString("R", I));
             GhostSettings.Save();
         }
+        private ToolStripMenuItem AddS(ToolStripItemCollection into, string text, Func<GhostStatsSettings, bool> on, ChangeS apply)
+        {
+            var it = new ToolStripMenuItem(text);
+            it.Click += (s, e) =>
+            {
+                GhostEngine.GhostEngine_GetStatsSettings(out GhostStatsSettings st);
+                apply(ref st);
+                GhostEngine.GhostEngine_SetStatsSettings(ref st);
+                SyncStats();
+            };
+            into.Add(it);
+            _marksS.Add((it, on));
+            return it;
+        }
 
+        private void BuildStatsMenu()
+        {
+            ToolStripItemCollection it = _statsMenu.Items;
+            AddS(it, "Scene totals (draws, tris, shadows, culling, textures)", s => s.showScene != 0, (ref GhostStatsSettings s) => s.showScene ^= 1);
+            AddS(it, "Selected object (verts, tris, quads, edges, materials, lights)", s => s.showObject != 0, (ref GhostStatsSettings s) => s.showObject ^= 1);
+            AddS(it, "Optimization hints for the selected object", s => s.showHints != 0, (ref GhostStatsSettings s) => s.showHints ^= 1);
+            AddS(it, "Profile per-object GPU time (adds overhead)", s => s.profObjects != 0, (ref GhostStatsSettings s) => s.profObjects ^= 1);
+            it.Add(new ToolStripSeparator());
+            //set to zero for all off?
+            AddS(it, "All on", s => false, (ref GhostStatsSettings s) => { s.showScene = s.showObject = s.showHints = s.profObjects=0; });
+            AddS(it, "All off", s => false, (ref GhostStatsSettings s) => { s.showScene = s.showObject = s.showHints = s.profObjects= 0; });
+        }
+
+        private void SyncStats()
+        {
+            GhostEngine.GhostEngine_GetStatsSettings(out GhostStatsSettings ss);
+            bool on = ss.showScene != 0 || ss.showObject != 0 || ss.showHints != 0;
+            string t = on ? "Stats \u25CF  \u25BE" : "Stats  \u25BE";
+            if (_statsBtn.Text != t) _statsBtn.Text = t;
+            Color c = on ? Color.FromArgb(0x5A, 0x42, 0x1E) : Color.FromArgb(0x2A, 0x2A, 0x30);
+            if (_statsBtn.BackColor != c) _statsBtn.BackColor = c;
+        }
         private void BuildToolMenu()
         {
             string[] names = { "Select", "Translate (move)", "Rotate", "Scale", "Dimension" };
             for (int i = 0; i < names.Length; i++)
             {
                 int t = i;
-                Add(_toolMenu.Items, names[i], s => s.tool == t, (ref GhostViewSettings s) => s.tool = t);
+                _toolItems[i] = Add(_toolMenu.Items, names[i], s => s.tool == t, (ref GhostViewSettings s) => s.tool = t);
             }
             _toolMenu.Items.Add(new ToolStripSeparator());
             Add(_toolMenu.Items, "Gizmo space: World", s => s.space == 0, (ref GhostViewSettings s) => s.space = 0);
@@ -501,7 +550,15 @@ namespace GhostShell
             GhostEngine.GhostEngine_GetPaintSettings(out GhostPaintInfo pi);
             foreach (var (item, on) in _marksP) item.Checked = on(pi);
             _paintModeItem.Checked = pi.active != 0;
+            GhostEngine.GhostEngine_GetStatsSettings(out GhostStatsSettings ss);
+            foreach (var (item, on) in _marksS) item.Checked = on(ss);
             RebuildLayerMenu(pi);
+            static string K(string id) { string t = GhostKeyBinds.Text(id); return t.Length > 0 ? "   (" + t + ")" : ""; }
+            string[] tk = { KeyIds.ToolSelect, KeyIds.ToolMove, KeyIds.ToolRotate, KeyIds.ToolScale, KeyIds.ToolDimension };
+            for (int i = 0; i < _toolItems.Length; i++) _toolItems[i].ShortcutKeyDisplayString = GhostKeyBinds.Text(tk[i]);
+            _paintModeItem.Text = "Paint Mode" + K(KeyIds.LandPaint);
+            _folItem.Text = "Foliage Paint Mode" + K(KeyIds.FoliPaint);
+            _sizeItem.Text = "Brush Size (units)" + K(KeyIds.LandBrushDown) + K(KeyIds.LandBrushUp);
         }
 
         private void Sync()
@@ -624,11 +681,12 @@ namespace GhostShell
             AddP(paintMenu.DropDownItems, "Erase Layer (weight returns to Layer 0)", p => p.tool == 6, (ref GhostPaintInfo p) => p.tool = 6);
             _layerMenu = Sub(it, "Active Layer (paint)");
             it.Add(new ToolStripSeparator());
-            var fol = new ToolStripMenuItem("Foliage Paint Mode   (O)");
-            fol.Click += (s, e) => GhostFoliageModel.PaintMode = !GhostFoliageModel.PaintMode;
-            it.Add(fol);
+            _folItem = new ToolStripMenuItem("Foliage Paint Mode");
+            _folItem.Click += (s, e) => GhostFoliageModel.PaintMode = !GhostFoliageModel.PaintMode;
+            it.Add(_folItem);
 
-            ToolStripMenuItem size = Sub(it, "Brush Size (units)    [  and  ]");
+            ToolStripMenuItem size = Sub(it, "Brush Size (units)");
+            _sizeItem = size;
             foreach (float s0 in new[] { 0.25f, 0.5f, 1f, 2f, 3f, 5f, 8f, 12f, 20f, 40f })
             {
                 float r = s0;
@@ -691,6 +749,7 @@ namespace GhostShell
             if (_paintBtn.Text != t) _paintBtn.Text = t;
             Color c = on ? Color.FromArgb(0x5A, 0x42, 0x1E) : Color.FromArgb(0x2A, 0x2A, 0x30);
             if (_paintBtn.BackColor != c) _paintBtn.BackColor = c;
+            SyncStats();
         }
 
 

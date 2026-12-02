@@ -1,22 +1,27 @@
 
 // GhostEngineDataCore.h
 
+
+
+static int g_flyKeys[7] = { 'W', 'S', 'A', 'D', 'E', VK_SPACE, 'Q' };   // forward, back, left, right, up, up (2nd), down
 // Averages the GPU profiler over 300 frames and prints one line to the Output window. Delete when done measuring.
 static void ProfLog()
 {
-    static double sum[8] = {}, tot = 0.0;
+    static double sum[GP_COUNT] = {}, tot = 0.0;
     static int n = 0;
     if (!g_prof.valid) return;
-    for (int i = 1; i < 8; i++) sum[i] += g_prof.seg[i];
+    for (int i = 1; i < GP_COUNT; i++) sum[i] += g_prof.seg[i];
     tot += g_prof.total;
     if (++n < 300) return;
     const char* mode[3] = { "SDR", "HDR10", "scRGB" };
-    char b[320];
-    snprintf(b, sizeof b, "[GhostX] prof  %s  scene=%dbpp  msaa=%ux  %dx%d | GPU %.2f ms | scene %.2f  msaa+resolve %.2f  fx %.2f  tonemap %.2f  ui %.2f\n",
-        mode[(int)GhostFmt().mode], GhostEngine_GetSceneBitsPerPixel(), (unsigned)g_msaa.active, g_mainRW, g_mainRH,
-        tot / n, sum[3] / n, sum[4] / n, sum[5] / n, sum[6] / n, sum[7] / n);
+    char b[600];
+    int len = snprintf(b, sizeof b, "[GhostX] prof  %s  scene=%dbpp  msaa=%ux  %dx%d | GPU %.2f ms |",
+        mode[(int)GhostFmt().mode], GhostEngine_GetSceneBitsPerPixel(), (unsigned)g_msaa.active, g_mainRW, g_mainRH, tot / n);
+    for (int i = 1; i < GP_COUNT && len < (int)sizeof b - 40; i++)
+        len += snprintf(b + len, sizeof b - len, " %s %.2f", GhostProf_SegName(i), sum[i] / n);
+    snprintf(b + len, sizeof b - len, "\n");
     OutputDebugStringA(b);
-    for (int i = 0; i < 8; i++) sum[i] = 0.0;
+    for (int i = 0; i < GP_COUNT; i++) sum[i] = 0.0;
     tot = 0.0; n = 0;
 }
 
@@ -186,7 +191,7 @@ void GhostEngine_Tick()
     }
 
     const bool modHeld = ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU)) & 0x8000) != 0;
-    auto down = [&](int vk) { return flyEnabled && !modHeld && (GetAsyncKeyState(vk) & 0x8000) != 0; };
+    auto down = [&](int vk) { return vk > 0 && flyEnabled && !modHeld && (GetAsyncKeyState(vk) & 0x8000) != 0; };
     // ---- Movement ----
     GhostVec3 forward = {
         cosf(g_pitch) * sinf(g_yaw),
@@ -198,12 +203,12 @@ void GhostEngine_Tick()
     GhostVec3 right = worldUp.Cross(forward).Normalize();   // was forward.Cross(worldUp)
     float speed = moveSpeed * dt;
 
-    if (down('W'))        g_eye = g_eye + forward * speed;
-    if (down('S'))        g_eye = g_eye - forward * speed;
-    if (down('A'))        g_eye = g_eye - right * speed;
-    if (down('D'))        g_eye = g_eye + right * speed;
-    if (down(VK_SPACE) || down('E')) g_eye.y += speed;
-    if (down('Q'))                   g_eye.y -= speed;
+    if (down(g_flyKeys[0]))  g_eye = g_eye + forward * speed;
+    if (down(g_flyKeys[1]))  g_eye = g_eye - forward * speed;
+    if (down(g_flyKeys[2]))  g_eye = g_eye - right * speed;
+    if (down(g_flyKeys[3]))  g_eye = g_eye + right * speed;
+    if (down(g_flyKeys[4]) || down(g_flyKeys[5])) g_eye.y += speed;
+    if (down(g_flyKeys[6]))  g_eye.y -= speed;
     // ---- Working state -> active camera ----
     if (cam)
     {
@@ -263,7 +268,12 @@ void GhostEngine_Resize(unsigned int width, unsigned int height)
     // GhostEnsureDepth creates depth buffer
   //  GhostResizeDepthBuffer(g_rhi, g_pipeline, 0, width, height);
 }
-
+void GhostEngine_SetFlyKeys(const int* vks, int count)
+{
+    if (!vks) return;
+    for (int i = 0; i < 7; i++)
+        g_flyKeys[i] = (i < count && vks[i] > 0 && vks[i] < 256) ? vks[i] : 0;
+}
 void GhostEngine_Shutdown()
 {
     GhostPad_Shutdown();
@@ -279,6 +289,7 @@ void GhostEngine_Shutdown()
     GhostShafts_Shutdown(g_shafts);
     GhostPost_Shutdown(g_post);
     GhostProf_Shutdown(g_prof);
+    GhostObjProf_Shutdown(g_objProf);
     GhostPipelineDestroy(g_pipeline);
     g_pipeline = nullptr;
 
@@ -1875,7 +1886,12 @@ static int Api_GetSceneName(char* buf, int size)
     CopyMsg(s == std::string::npos ? g_scenePath : g_scenePath.substr(s + 1), buf, size);
     return 1;
 }
-
+static int Api_ResolvePath(const char* rel, char* out, int size)
+{
+    if (!rel || !*rel || !out || size <= 0) return 0;
+    CopyMsg(StoredToAbs(rel), out, size);
+    return 1;
+}
 static void Api_Quit() { g_quitRequested = true; }
 static int Api_GetObjectProps(int id, GhostObjectProps* out)
 {
@@ -2014,6 +2030,7 @@ static void BuildGameApi()
     a.ModelClipLength = Api_ModelClipLength;
     a.IsTerrain = Api_IsTerrain;
     a.GetTerrainHeight = Api_GetTerrainHeight;
+    a.ResolvePath = Api_ResolvePath;
 }
 
 // Runs between steps (never inside game code). The editor's own scene stays safe in g_playBackup.
@@ -2532,7 +2549,9 @@ void GhostEngine_SetGameStartCamera(int id)
 void GhostEngine_MouseWheel(int delta)
 {
     if (!g_inputEnabled) return;
+    if (StatsWheel(delta)) return;
     const float notches = (float)delta / 120.0f;
+   
 
     if (g_playState == GhostPlayState::Editing)       // wheel = dolly, right mouse + wheel = fly speed
     {
@@ -4209,7 +4228,8 @@ void GhostEngine_GetWorldSettings(GhostWorldInfo* out)
     const GhostWorldCfg& c = g_world;
     *out = { c.streaming, c.lod, c.cull, c.showCells, c.maxLoads, c.loadDist, c.unloadPad, c.msBudget, c.lodDist1, c.lodDist2, c.farPlane, c.nearPlane,
              c.fovOverride, c.cullMarginDeg, c.landCullMode, c.landCullPad, c.landCullSafe, c.landDrawDist, c.lodBias, c.lodForce,
-             c.objDrawDist, c.objFadeLen, c.occlusion, c.occMinDist, c.occMargin, c.dynRes, c.dynTargetFps, c.dynMin, c.dynMax, c.fxInEditor, c.aniso, c.texMip, c.lightQuality, c.reflQuality };
+             c.objDrawDist, c.objFadeLen, c.occlusion, c.occMinDist, c.occMargin, c.dynRes, c.dynTargetFps, c.dynMin, c.dynMax,c.fxInEditor, c.aniso, c.texMip, c.lightQuality, c.reflQuality,
+             c.shadowQuality, c.aoQuality, c.giQuality, c.shaftQuality, c.lensQuality, c.ssrQuality, c.shadowCull };
 }
 
 void GhostEngine_SetWorldSettings(const GhostWorldInfo* in)
@@ -4227,6 +4247,9 @@ void GhostEngine_SetWorldSettings(const GhostWorldInfo* in)
     c.dynRes = in->dynRes; c.dynTargetFps = in->dynTargetFps; c.dynMin = in->dynMin; c.dynMax = in->dynMax;
     c.fxInEditor = in->fxInEditor;
     c.aniso = in->aniso; c.texMip = in->texMip; c.lightQuality = in->lightQuality; c.reflQuality = in->reflQuality;
+    c.shadowQuality = in->shadowQuality; c.aoQuality = in->aoQuality; c.giQuality = in->giQuality;
+    c.shaftQuality = in->shaftQuality;   c.lensQuality = in->lensQuality; c.ssrQuality = in->ssrQuality;
+    c.shadowCull = in->shadowCull;
     GhostWorld_Sanitize(c);
     g_world = c;
     GhostWorld_Save(c);
@@ -4690,3 +4713,47 @@ int  GhostEngine_GetColorMode() { return (int)GhostFmt().mode; }
 int  GhostEngine_GetSceneBitsPerPixel() { return GhostFmt().scene == DXGI_FORMAT_R16G16B16A16_FLOAT ? 64 : 32; }
 int  GhostEngine_GetHdrDisplay() { return GhostFmt().hdrDisplay ? 1 : 0; }
 void GhostEngine_SetPaperWhite(float n) { GhostFmt().paperWhite = (n != n) ? 200.0f : (n < 80.0f ? 80.0f : (n > 1000.0f ? 1000.0f : n)); }
+
+void GhostEngine_GetFrameStats(GhostFrameStatsInfo* out) { if (out) FillFrameStats(*out); }
+
+int GhostEngine_GetObjectStats(int id, GhostObjectStatsInfo* out)
+{
+    if (!out) return 0;
+    return BuildObjectStats(id, *out) ? 1 : 0;
+}
+
+int GhostEngine_GetObjectHints(int id, char* buf, int size)
+{
+    if (!buf || size <= 0) return 0;
+    buf[0] = 0;
+    GhostObjectStatsInfo s;
+    if (!BuildObjectStats(id, s)) return 0;
+    std::string h;
+    BuildObjectHints(s, h);
+    CopyMsg(h, buf, size);
+    return 1;
+}
+
+void GhostEngine_GetStatsSettings(GhostStatsSettings* out) { if (out) *out = g_statsCfg; }
+void GhostEngine_SetStatsSettings(const GhostStatsSettings* in)
+{
+    if (!in) return;
+    g_statsCfg = { in->showScene ? 1 : 0, in->showObject ? 1 : 0, in->showHints ? 1 : 0, in->profObjects ? 1 : 0 };
+    g_objProf.want = g_statsCfg.profObjects != 0;
+}
+
+int GhostEngine_GetObjectTimes(GhostObjTimeInfo* out, int maxCount)
+{
+    if (!out || maxCount <= 0) return 0;
+    std::vector<GhostObjTimeInfo> v;
+    BuildObjectTimes(v);
+    int n = 0;
+    for (const GhostObjTimeInfo& t : v) { if (n >= maxCount) break; out[n++] = t; }
+    return n;
+}
+
+void GhostEngine_GetBucketTimes(float* out, int count)
+{
+    if (!out) return;
+    for (int i = 0; i < count; i++) out[i] = i < PK_COUNT ? g_objProf.bucket[i] : 0.0f;
+}

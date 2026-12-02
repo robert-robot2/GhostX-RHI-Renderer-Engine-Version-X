@@ -287,7 +287,7 @@ static bool TryPortal(Body& b, int entry)
     if (!G->GetObjectProps(entry, &pr)) return false;
     const bool go = pr.portalTrigger == 0 ||
         (pr.portalTrigger == 1 && (G->KeyPressed(VK_DOWN) || Bind_Pressed(ACT_BACK))) ||
-        (pr.portalTrigger == 2 && G->KeyPressed('F'));
+        (pr.portalTrigger == 2 && Bind_Pressed(ACT_INTERACT));   
     if (!go) return false;
     if (strstr(pr.link, ".ghostscene")) { const bool ok = G->LoadScene(pr.link) != 0; if (ok) Sfx("pipe"); return ok; }
 

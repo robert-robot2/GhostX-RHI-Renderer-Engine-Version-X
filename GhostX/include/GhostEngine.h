@@ -268,6 +268,8 @@ struct GhostWorldInfo
     float dynTargetFps, dynMin, dynMax;
     int   fxInEditor;
     int   aniso, texMip, lightQuality, reflQuality;
+    int   shadowQuality, aoQuality, giQuality, shaftQuality, lensQuality, ssrQuality;   // NEW, appended at the end
+    int shadowCull;
 };
 struct GhostWorldStatsInfo
 {
@@ -307,6 +309,41 @@ struct GhostFoliageLayerInfo
 };
 struct GhostFoliageBrushInfo { int active, erase, onLandscape, onObjects, eraseAll, activeLayerId; };
 struct GhostFoliageStatsInfo { int layers, chunks, instances, chunksDrawn, instancesDrawn, shadowChunks; };
+
+struct GhostStatsSettings { int showScene, showObject, showHints, profObjects; };
+
+struct GhostFrameStatsInfo
+{
+    int   gpuValid;
+    float gpuMs, cpuRecordMs, fps;
+    float seg[12];
+    int   drawCalls, triangles, instDraws, instTris, shadowDraws, shadowTris;
+    int   objects, lights, lightsActive, shadowSlices, shadowLightsOff;
+    int   objectsCulled, objectsDistCulled, objectsOccluded;
+    int   cells, cellsResident, cellsDrawn, landTris;
+    int   textures; float textureMB;
+    int   renderW, renderH; float renderScale;
+    int   foliageInstances, foliageInstancesDrawn;
+    int   catDraws[8], catTris[8];          // object, land, particle, translucent, foliage
+    int   shadowCulled, objProfValid;
+    float bucketMs[16];                     // PK_* buckets
+};
+
+struct GhostObjTimeInfo { int id, kind, isLand, slots; float drawMs, shadowMs, totalMs; unsigned int tris; };
+
+struct GhostObjectStatsInfo
+{
+    int   valid, kind;                               // kind: 0 mesh, 1 sprite, 2 tile map, 3 animated model
+    unsigned int vertices, weldedVertices, triangles, edges, quads, looseTris;
+    int   materialSlots, drawCalls, lod;             // lod: tile maps only, -1 = n/a
+    int   texturesUsed, mapsUsed;
+    float textureMB;
+    int   translucentSlots, maskedSlots, sssSlots, wpoSlots, anisoSlots, normalMapSlots, emissiveSlots;
+    int   lightsAffecting, recvShadowLights, castShadowLights, shadowMapDraws;
+    int   castsShadows, receivesShadows, hasCollider;
+    float distance, screenPct, drawDistance;
+};
+
 
 
 extern "C"
@@ -685,5 +722,17 @@ extern "C"
 
     GHOST_API void GhostEngine_GetCullSettings(GhostCullInfo* out);
     GHOST_API void GhostEngine_SetCullSettings(const GhostCullInfo* in);
+
+    // Fly camera keys (virtual-key codes): forward, back, left, right, up, up (second key), down. 0 = unbound
+    GHOST_API void GhostEngine_SetFlyKeys(const int* vks, int count);
+
+    GHOST_API void GhostEngine_GetFrameStats(GhostFrameStatsInfo* out);
+    GHOST_API int  GhostEngine_GetObjectStats(int objectId, GhostObjectStatsInfo* out);
+    GHOST_API int  GhostEngine_GetObjectHints(int objectId, char* buf, int bufSize);   // lines joined with '\n'
+    GHOST_API void GhostEngine_GetStatsSettings(GhostStatsSettings* out);
+    GHOST_API void GhostEngine_SetStatsSettings(const GhostStatsSettings* in);
+
+    GHOST_API int  GhostEngine_GetObjectTimes(GhostObjTimeInfo* out, int maxCount);   // sorted by total ms, descending
+    GHOST_API void GhostEngine_GetBucketTimes(float* out, int count);                 // PK_COUNT buckets
 
 }

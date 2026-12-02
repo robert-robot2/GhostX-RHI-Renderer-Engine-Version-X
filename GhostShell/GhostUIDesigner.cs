@@ -609,23 +609,32 @@ namespace GhostShell
 
         private void OnKey(object? sender, KeyEventArgs e)
         {
+            Keys chord = GhostKeyBinds.Normalize(e.KeyData);
             bool handled = true;
-            if (e.Control && e.KeyCode == Keys.Z) Undo();
-            else if (e.Control && e.KeyCode == Keys.Y) Redo();
-            else if (e.Control && e.KeyCode == Keys.D) DuplicateSelected();
-            else if (e.KeyCode == Keys.Delete) DeleteSelected();
-            else if (sender == _canvas && _sel != null &&
-                     (e.KeyCode == Keys.Left || e.KeyCode == Keys.Right || e.KeyCode == Keys.Up || e.KeyCode == Keys.Down))
-            {
-                int step = e.Shift ? 10 : 1;
-                _canvas.Nudge(e.KeyCode == Keys.Left ? -step : e.KeyCode == Keys.Right ? step : 0,
-                              e.KeyCode == Keys.Up ? -step : e.KeyCode == Keys.Down ? step : 0);
-                _grid.Refresh();
-                Commit();
-            }
+            if (chord == GhostKeyBinds.Get(KeyIds.UdUndo)) Undo();
+            else if (chord == GhostKeyBinds.Get(KeyIds.UdRedo)) Redo();
+            else if (chord == GhostKeyBinds.Get(KeyIds.UdDup)) DuplicateSelected();
+            else if (chord == GhostKeyBinds.Get(KeyIds.UdDelete)) DeleteSelected();
+            else if (sender == _canvas && _sel != null && TryNudge(chord)) { }
             else handled = false;
 
             if (handled) { e.Handled = true; e.SuppressKeyPress = true; }
+        }
+
+        private bool TryNudge(Keys chord)
+        {
+            Keys bare = chord & ~Keys.Shift;                       // Shift = x10
+            int dx = 0, dy = 0;
+            if (bare == GhostKeyBinds.Get(KeyIds.UdLeft)) dx = -1;
+            else if (bare == GhostKeyBinds.Get(KeyIds.UdRight)) dx = 1;
+            else if (bare == GhostKeyBinds.Get(KeyIds.UdUp)) dy = -1;
+            else if (bare == GhostKeyBinds.Get(KeyIds.UdDown)) dy = 1;
+            else return false;
+            int step = (chord & Keys.Shift) != 0 ? 10 : 1;
+            _canvas.Nudge(dx * step, dy * step);
+            _grid.Refresh();
+            Commit();
+            return true;
         }
 
         private void TreeDrag(object? s, DragEventArgs e) =>

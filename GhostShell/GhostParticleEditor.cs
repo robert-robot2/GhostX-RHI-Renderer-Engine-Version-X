@@ -352,7 +352,10 @@ namespace GhostShell
                 }
                 ShowSelected();
             };
-            _list.KeyDown += (s, e) => { if (e.KeyCode == Keys.Delete) { RemoveSelected(); e.Handled = true; } };
+            _list.KeyDown += (s, e) =>
+            {
+                if (GhostKeyBinds.Normalize(e.KeyData) == GhostKeyBinds.Get(KeyIds.PeRemove)) { RemoveSelected(); e.Handled = true; }
+            };
 
             _grid = new PropertyGrid
             {

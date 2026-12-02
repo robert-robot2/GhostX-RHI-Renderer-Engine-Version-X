@@ -5,6 +5,10 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Windows.Forms;
+using System.Diagnostics;
+using VbFs = Microsoft.VisualBasic.FileIO.FileSystem;
+using VbUI = Microsoft.VisualBasic.FileIO.UIOption;
+using VbRecycle = Microsoft.VisualBasic.FileIO.RecycleOption;
 
 namespace GhostShell
 {
@@ -28,8 +32,8 @@ namespace GhostShell
         private static readonly Dictionary<string, Bitmap> ThumbCache = new(StringComparer.OrdinalIgnoreCase);
         private static Bitmap? _folderIcon, _sceneIcon, _blankIcon, _uiIcon, _animIcon, _modelIcon, _audioIcon;
         private Point _pressPoint;
+        private List<Entry> _entries = new();
 
-       
         public event Action<int>? ApplyRequested;
         public event Action<string>? OpenSceneRequested;
         public event Action<string>? OpenUIRequested;
@@ -41,6 +45,8 @@ namespace GhostShell
         public GhostContentBrowser()
         {
             BackColor = Bg;
+            SetStyle(ControlStyles.Selectable, true);     // so the Delete key reaches the browser
+            TabStop = true;
 
             var bar = new Panel { Dock = DockStyle.Top, Height = 30, BackColor = Bg };
             _hint = new Label
@@ -366,7 +372,7 @@ namespace GhostShell
                 _hint.Text = "Content" + rel + "   -   drop images or 3D models here to import   -   double-click a scene to open it   -   drag a tile onto an object (Shift = one face)";
             }
             _up.Visible = _folder != null && !atRoot;
-
+            _entries = entries;
             _flow.SuspendLayout();
             var old = _flow.Controls.Cast<Control>().ToArray();
             _flow.Controls.Clear();
@@ -430,22 +436,18 @@ namespace GhostShell
             };
             tile.Controls.Add(pic);
             tile.Controls.Add(lbl);
-            ContextMenuStrip? ctx = null;
-            if (e.IsModel)
-            {
-                ctx = new ContextMenuStrip();
-                ctx.Items.Add("Re-import from source", null, (s, ev) => ReimportTile(e, false));
-                ctx.Items.Add("Re-import with settings...", null, (s, ev) => ReimportTile(e, true));
-                tile.Disposed += (s, ev) => ctx.Dispose();
-            }
+            ContextMenuStrip ctx = BuildTileMenu(e);
+            tile.Disposed += (s, ev) => ctx.Dispose();
             foreach (Control c in new Control[] { tile, pic, lbl })
             {
-                if (ctx != null) c.ContextMenuStrip = ctx;
+                c.ContextMenuStrip = ctx;
                 _tip.SetToolTip(c, e.Tip);
                 WireFileDrop(c);                                   // dropping files on a tile still imports them
 
                 c.MouseDown += (s, ev) =>
                 {
+                    Focus();                                               // keyboard focus for the Delete key
+                    if (ev.Button == MouseButtons.Right) { _selectedKey = e.Key; Highlight(); return; }
                     if (ev.Button != MouseButtons.Left) return;
                     _pressKey = e.Key;
                     _pressPoint = Control.MousePosition;
@@ -509,7 +511,137 @@ namespace GhostShell
             }
             return tile;
         }
+        // ---------------- right-click menu + delete ----------------
+        private ContextMenuStrip BuildTileMenu(Entry e)
+        {
+            var m = new ContextMenuStrip { BackColor = Bg2, ForeColor = Fg, ShowImageMargin = false };
+            if (e.IsFolder || e.IsScene || e.IsUI || e.IsAnim) m.Items.Add("Open", null, (s, ev) => OpenEntry(e));
+            if (e.IsModel)
+            {
+                m.Items.Add("Re-import from source", null, (s, ev) => ReimportTile(e, false));
+                m.Items.Add("Re-import with settings...", null, (s, ev) => ReimportTile(e, true));
+            }
+            if (e.Path != null) m.Items.Add("Show in Explorer", null, (s, ev) => ShowInExplorer(e));
+            if (m.Items.Count > 0) m.Items.Add(new ToolStripSeparator());
+            var del = new ToolStripMenuItem("Delete...")
+            {
+                Enabled = e.Path != null,                                     // built-in textures have no file
+                ShortcutKeyDisplayString = GhostKeyBinds.Text(KeyIds.CbDelete),
+            };
+            del.Click += (s, ev) => BeginInvoke(new Action(() => DeleteEntry(e)));    // after the menu closes: the rebuild disposes the tile
+            m.Items.Add(del);
+            return m;
+        }
 
+        private void OpenEntry(Entry e) => BeginInvoke(new Action(() =>
+        {
+            if (e.IsFolder) { _folder = e.Path; Rebuild(); }
+            else if (e.IsScene) OpenSceneRequested?.Invoke(e.Path!);
+            else if (e.IsUI) OpenUIRequested?.Invoke(e.Path!);
+            else if (e.IsAnim) OpenAnimRequested?.Invoke(e.Path!);
+        }));
+
+        private static void ShowInExplorer(Entry e)
+        {
+            try
+            {
+                string args = e.IsFolder ? $"\"{e.Path}\"" : $"/select,\"{e.Path}\"";
+                Process.Start(new ProcessStartInfo("explorer.exe", args) { UseShellExecute = true });
+            }
+            catch { }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (GhostKeyBinds.Normalize(e.KeyData) != GhostKeyBinds.Get(KeyIds.CbDelete)) return;
+            Entry? sel = _entries.FirstOrDefault(x => x.Key == _selectedKey);
+            if (sel == null || sel.Path == null) System.Media.SystemSounds.Beep.Play();
+            else DeleteEntry(sel);
+            e.Handled = true;
+        }
+
+        private static bool SamePath(string a, string b) =>
+            string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)),
+                          Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)), StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsInside(string file, string folder) =>
+            Path.GetFullPath(file).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)) + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase);
+
+        // null = fine to delete, otherwise why not
+        private static string? DeleteBlocker(Entry e)
+        {
+            if (GhostPlay.State != 0) return "Stop playing first.";
+            string path = e.Path!;
+            string? open = GhostSceneFile.CurrentPath, root = GhostProject.Root, start = GhostProject.Current?.StartScene;
+            string? startAbs = (root != null && !string.IsNullOrEmpty(start)) ? Path.Combine(root, start) : null;
+
+            if (e.IsScene)
+            {
+                if (open != null && SamePath(open, path)) return "This scene is open in the editor. Open another scene first.";
+                if (startAbs != null && SamePath(startAbs, path)) return "This is the project's Start Scene. Choose another one first (File > Set Current Scene as Start Scene).";
+            }
+            if (e.IsFolder)
+            {
+                if (open != null && IsInside(open, path)) return "The scene that is open in the editor is inside this folder.";
+                if (startAbs != null && IsInside(startAbs, path)) return "The project's Start Scene is inside this folder.";
+            }
+            return null;
+        }
+
+        private void DeleteEntry(Entry e)
+        {
+            if (e.Path == null) { System.Media.SystemSounds.Beep.Play(); return; }
+            string path = e.Path;
+            string? why = DeleteBlocker(e);
+            if (why != null) { MessageBox.Show(FindForm(), why, "Delete", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+
+            string kind, note;
+            if (e.IsFolder)
+            {
+                int n = 0;
+                try { n = Directory.GetFiles(path, "*", SearchOption.AllDirectories).Length; } catch { }
+                kind = "folder";
+                note = $"It holds {n} file(s). Anything that uses them will show as missing.";
+            }
+            else if (e.IsScene) { kind = "scene"; note = "Levels or portals that load this scene will fail to find it."; }
+            else if (e.IsModel) { kind = "model"; note = "Scenes that place this model will show a red placeholder cube. Its skeleton file is deleted too. Restart the editor to unload it from memory."; }
+            else if (e.IsAnim) { kind = "animation"; note = "Sprites and models that use it will lose their animation."; }
+            else if (e.IsUI) { kind = "UI"; note = "Game code that loads this UI will fail to find it."; }
+            else if (e.IsAudio) { kind = "audio file"; note = "Sounds in the Audio Mixer that point to it will be reported missing."; }
+            else { kind = "image"; note = "Objects that use it will show it as missing the next time their scene loads (it stays in memory until then)."; }
+
+            if (MessageBox.Show(FindForm(), $"Move the {kind} \"{e.Label}\" to the Recycle Bin?\n\n{note}", "Delete",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+
+            try
+            {
+                if (e.IsFolder) VbFs.DeleteDirectory(path, VbUI.OnlyErrorDialogs, VbRecycle.SendToRecycleBin);
+                else
+                {
+                    VbFs.DeleteFile(path, VbUI.OnlyErrorDialogs, VbRecycle.SendToRecycleBin);
+                    if (e.IsModel)
+                    {
+                        string skin = Path.ChangeExtension(path, ".ghostskin");
+                        if (File.Exists(skin)) VbFs.DeleteFile(skin, VbUI.OnlyErrorDialogs, VbRecycle.SendToRecycleBin);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(FindForm(), ex.Message, "Delete failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var dead = new List<Bitmap>();                                     // thumbnails of what is gone
+            foreach (string k in ThumbCache.Keys.ToList())
+                if (SamePath(k, path) || (e.IsFolder && IsInside(k, path))) { dead.Add(ThumbCache[k]); ThumbCache.Remove(k); }
+
+            _selectedKey = "";
+            QueueRebuild();
+            BeginInvoke(new Action(() => { foreach (Bitmap b in dead) b.Dispose(); }));   // after the rebuild has dropped the tiles
+        }
         // ---------------- thumbnails and icons ----------------
         private static Bitmap ThumbFor(string path)
         {

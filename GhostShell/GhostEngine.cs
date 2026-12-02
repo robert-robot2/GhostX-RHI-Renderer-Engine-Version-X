@@ -355,6 +355,8 @@ namespace GhostShell
         public float dynTargetFps, dynMin, dynMax;
         public int fxInEditor;
         public int aniso, texMip, lightQuality, reflQuality;
+        public int shadowQuality, aoQuality, giQuality, shaftQuality, lensQuality, ssrQuality;
+        public int shadowCull;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct GhostWorldStatsInfo
@@ -372,6 +374,49 @@ namespace GhostShell
         public float radiusScale, radiusPad, safeRadius, minScreenPct;
         public int showSpheres;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GhostStatsSettings { public int showScene, showObject, showHints, profObjects; }
+
+    [StructLayout(LayoutKind.Sequential)]
+
+    internal struct GhostFrameStatsInfo
+    {
+        public int gpuValid;
+        public float gpuMs, cpuRecordMs, fps;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 12)]
+        public float[] seg;
+        public int drawCalls, triangles, instDraws, instTris, shadowDraws, shadowTris;
+        public int objects, lights, lightsActive, shadowSlices, shadowLightsOff;
+        public int objectsCulled, objectsDistCulled, objectsOccluded;
+        public int cells, cellsResident, cellsDrawn, landTris;
+        public int textures; float textureMB;
+        public int renderW, renderH; float renderScale;
+        public int foliageInstances, foliageInstancesDrawn;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)] public int[] catDraws;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)] public int[] catTris;
+        public int shadowCulled, objProfValid;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)] public float[] bucketMs;
+    };
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GhostObjTimeInfo { public int id, kind, isLand, slots; public float drawMs, shadowMs, totalMs; public uint tris; }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GhostObjectStatsInfo
+    {
+        public int valid, kind;                               // kind: 0 mesh, 1 sprite, 2 tile map, 3 animated model
+        public uint vertices, weldedVertices, triangles, edges, quads, looseTris;
+        public int materialSlots, drawCalls, lod;             // lod: tile maps only, -1 = n/a
+        public int texturesUsed, mapsUsed;
+        public float textureMB;
+        public int translucentSlots, maskedSlots, sssSlots, wpoSlots, anisoSlots, normalMapSlots, emissiveSlots;
+        public int lightsAffecting, recvShadowLights, castShadowLights, shadowMapDraws;
+        public int castsShadows, receivesShadows, hasCollider;
+        public float distance, screenPct, drawDistance;
+    };
+
+
+
+
 
     internal static class GhostEngine
     {
@@ -890,6 +935,31 @@ namespace GhostShell
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_GetCullSettings(out GhostCullInfo c);
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] public static extern void GhostEngine_SetCullSettings(ref GhostCullInfo c);
 
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void GhostEngine_SetFlyKeys([In] int[] vks, int count);
+
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void GhostEngine_GetStatsSettings(out GhostStatsSettings s);
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void GhostEngine_SetStatsSettings(ref GhostStatsSettings s);
+
+
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void GhostEngine_GetFrameStats(out GhostFrameStatsInfo stats);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int GhostEngine_GetObjectStats(int objectId, out GhostObjectStatsInfo stats);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+        public static extern int GhostEngine_GetObjectHints(int objectId, StringBuilder buf, int bufSize);
+
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int GhostEngine_GetObjectTimes([Out] GhostObjTimeInfo[] buf, int maxCount);
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void GhostEngine_GetBucketTimes([Out] float[] buf, int count);
 
     }
 }

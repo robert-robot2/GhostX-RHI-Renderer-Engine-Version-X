@@ -1,10 +1,16 @@
 #pragma once
 // Bindings.h: rebindable keyboard actions
 
-enum Action { ACT_LEFT = 0, ACT_RIGHT, ACT_FORWARD, ACT_BACK, ACT_SPRINT, ACT_JUMP, ACT_ATTACK, ACT_COUNT };
+enum Action
+{
+    ACT_LEFT = 0, ACT_RIGHT, ACT_FORWARD, ACT_BACK, ACT_SPRINT, ACT_JUMP, ACT_ATTACK,
+    ACT_PLAYER_COUNT,                      // everything above can also be bound to a gamepad button
+    ACT_CAM_LEFT = ACT_PLAYER_COUNT, ACT_CAM_RIGHT, ACT_CAM_RESET, ACT_INTERACT, ACT_PAUSE,
+    ACT_COUNT
+};
 
-void Bind_Init();                         // defaults, then load the saved file
-void Bind_Reset();                        // back to defaults (and saves)
+void Bind_Init();                         // built-in defaults, project defaults (Content/Input/GameControls.cfg), then this player's changes
+void Bind_Reset();                        // back to the project defaults (and saves)
 bool Bind_Down(int act);
 bool Bind_Pressed(int act);
 bool Bind_Released(int act);

@@ -43,6 +43,8 @@ struct GhostWorldCfg
     int   texMip = 0;               // 0..4 mip levels dropped
     int   lightQuality = 3;         // 0 low .. 3 ultra (3 = the scene's own values)
     int   reflQuality = 3;
+    int shadowQuality = 3, aoQuality = 3, giQuality = 3, shaftQuality = 3, lensQuality = 3, ssrQuality = 3;
+    int shadowCull = 1;
 };
 
 struct GhostWorldStats
@@ -92,6 +94,13 @@ inline void GhostWorld_Sanitize(GhostWorldCfg& c)
     c.texMip = c.texMip < 0 ? 0 : (c.texMip > 4 ? 4 : c.texMip);
     c.lightQuality = c.lightQuality < 0 ? 0 : (c.lightQuality > 3 ? 3 : c.lightQuality);
     c.reflQuality = c.reflQuality < 0 ? 0 : (c.reflQuality > 3 ? 3 : c.reflQuality);
+    c.shadowQuality = c.shadowQuality < 0 ? 0 : (c.shadowQuality > 3 ? 3 : c.shadowQuality);
+    c.aoQuality = c.aoQuality < 0 ? 0 : (c.aoQuality > 3 ? 3 : c.aoQuality);
+    c.giQuality = c.giQuality < 0 ? 0 : (c.giQuality > 3 ? 3 : c.giQuality);
+    c.shaftQuality = c.shaftQuality < 0 ? 0 : (c.shaftQuality > 3 ? 3 : c.shaftQuality);
+    c.lensQuality = c.lensQuality < 0 ? 0 : (c.lensQuality > 3 ? 3 : c.lensQuality);
+    c.ssrQuality = c.ssrQuality < 0 ? 0 : (c.ssrQuality > 3 ? 3 : c.ssrQuality);
+    c.shadowCull = c.shadowCull ? 1 : 0;
 }
 
 // Per-machine settings file (until the settings move into the .ghostscene)
@@ -120,12 +129,22 @@ inline void GhostWorld_Save(const GhostWorldCfg& c)
     fprintf(f, "objDrawDist %g\nobjFadeLen %g\nocclusion %d\noccMinDist %g\noccMargin %g\ndynRes %d\ndynTargetFps %g\ndynMin %g\ndynMax %g\nfxInEditor %d\n",
         c.objDrawDist, c.objFadeLen, c.occlusion, c.occMinDist, c.occMargin, c.dynRes, c.dynTargetFps, c.dynMin, c.dynMax, c.fxInEditor);
     fprintf(f, "aniso %d\ntexMip %d\nlightQuality %d\nreflQuality %d\n", c.aniso, c.texMip, c.lightQuality, c.reflQuality);
+    fprintf(f, "shadowQuality %d\naoQuality %d\ngiQuality %d\nshaftQuality %d\nlensQuality %d\nssrQuality %d\n",
+        c.shadowQuality, c.aoQuality, c.giQuality, c.shaftQuality, c.lensQuality, c.ssrQuality);
+    fprintf(f, "shadowCull %d\n", c.shadowCull);
     fclose(f);
 }
 
 inline void GhostWorld_Load(GhostWorldCfg& c)
 {
     char path[MAX_PATH + 32];
+    // Make sure c.lightQuality has already been initialized before calling GhostWorld_Load().
+    c.shadowQuality = c.lightQuality;
+    c.aoQuality = c.lightQuality;
+    c.giQuality = c.lightQuality;
+    c.shaftQuality = c.lightQuality;
+    c.lensQuality = c.lightQuality;
+    c.ssrQuality = c.lightQuality;
     if (!GhostWorld_CfgPath(path, sizeof path)) { GhostWorld_Sanitize(c); return; }
     FILE* f = nullptr;
     if (fopen_s(&f, path, "r") == 0 && f)
@@ -167,6 +186,13 @@ inline void GhostWorld_Load(GhostWorldCfg& c)
             else if (!strcmp(key, "texMip")) c.texMip = (int)v;
             else if (!strcmp(key, "lightQuality")) c.lightQuality = (int)v;
             else if (!strcmp(key, "reflQuality")) c.reflQuality = (int)v;
+            else if (!strcmp(key, "shadowQuality")) c.shadowQuality = (int)v;
+            else if (!strcmp(key, "aoQuality")) c.aoQuality = (int)v;
+            else if (!strcmp(key, "giQuality")) c.giQuality = (int)v;
+            else if (!strcmp(key, "shaftQuality")) c.shaftQuality = (int)v;
+            else if (!strcmp(key, "lensQuality")) c.lensQuality = (int)v;
+            else if (!strcmp(key, "ssrQuality")) c.ssrQuality = (int)v;
+            else if (!strcmp(key, "shadowCull")) c.shadowCull = (int)v;
         }
         fclose(f);
     }
