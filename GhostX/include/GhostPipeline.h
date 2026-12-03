@@ -30,6 +30,8 @@ struct GhostVertex {
     float nx, ny, nz;    // NORMAL
     float u, v;          // TEXCOORD
 };
+constexpr unsigned int GHOST_TERRAIN_LAYERS = 8;       // = GHOST_TILEMAP_MAX_LAYERS
+
 struct GhostObjectCB            // matches cbuffer MVPBuffer (VS) and ObjectBuffer (PS), both at b0
 {
     GhostMat4 model;
@@ -52,8 +54,10 @@ struct GhostObjectCB            // matches cbuffer MVPBuffer (VS) and ObjectBuff
     float     tileP[8];                   // Tile Map: [0] weight texture A, [1] weight texture B, [2] layer of this pass, [4] gridX, [5] gridY, [6] 1 = checker look
     float     sssP[4];                    // x transmission, y density, z min thickness, w reserved
     float     foliP[12];                  // foliage (see FoliFillCB in GhostEngine.cpp)
+    float     terrP[4];                   // x = layers in use (> 0 = single-pass terrain)
+    float     terrL[GHOST_TERRAIN_LAYERS * 4][4];   // per layer, 4 float4 (see FillTerrainCB)
 };
-static_assert(sizeof(GhostObjectCB) == 944, "GhostObjectCB layout must match the HLSL cbuffer");
+static_assert(sizeof(GhostObjectCB) == 1472, "GhostObjectCB layout must match the HLSL cbuffer");
 
 constexpr unsigned int GHOST_SHADOW_SIZE = 1024;     // each shadow map is 1024 x 1024
 constexpr unsigned int GHOST_SHADOW_SLICES = 16;       // a directional light uses 1, a point or rect light 6
@@ -117,7 +121,7 @@ constexpr unsigned long long GHOST_SCENE_CB_SIZE = (sizeof(GhostSceneCB) + 255) 
 
 
 constexpr unsigned int       GHOST_MAX_OBJECTS = 2048;          // was 1024: draw slots
-constexpr unsigned long long GHOST_OBJECT_CB_STRIDE = 1024;
+constexpr unsigned long long GHOST_OBJECT_CB_STRIDE = 2048;
 static_assert(sizeof(GhostObjectCB) <= GHOST_OBJECT_CB_STRIDE, "GhostObjectCB too large");
 
 constexpr unsigned int       GHOST_MAX_TEXTURES = 1024;

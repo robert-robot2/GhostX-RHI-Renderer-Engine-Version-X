@@ -212,8 +212,30 @@ static const GhostParamDesc kSkyParams[] =
         P_FLOAT("Glare Bleed Through Clouds", "Clouds", 0.35f, 0.0f, 1.0f),
         P_FLOAT("Clouds Hide Stars", "Clouds", 1.0f, 0.0f, 1.0f),
 
+        P_BOOL("Cull Sun Effects Off-Screen", "Sky Culling", 1.0f),
+        P_BOOL("Cull Moon Effects Off-Screen", "Sky Culling", 1.0f),
+        P_FLOAT("Cull Edge Margin (deg)", "Sky Culling", 5.0f, 0.0f, 45.0f),
+        P_ENUM("Sun Disc + Glow Culling", "Sky Culling", 0.0f, "Use Master|Cull Off-Screen|Never Cull"),
+        P_ENUM("Sun Texture Culling", "Sky Culling", 0.0f, "Use Master|Cull Off-Screen|Never Cull"),
+        P_ENUM("Sun Body Culling", "Sky Culling", 0.0f, "Use Master|Cull Off-Screen|Never Cull"),
+        P_ENUM("Sun Glare Culling", "Sky Culling", 0.0f, "Use Master|Cull Off-Screen|Never Cull"),
+        P_ENUM("Moon Disc + Glow Culling", "Sky Culling", 0.0f, "Use Master|Cull Off-Screen|Never Cull"),
+        P_ENUM("Moon Texture Culling", "Sky Culling", 0.0f, "Use Master|Cull Off-Screen|Never Cull"),
+        P_ENUM("Moon Glare Culling", "Sky Culling", 0.0f, "Use Master|Cull Off-Screen|Never Cull"),
 
+        P_BOOL("Cull Stars Off-Screen", "Star Culling", 1.0f),
+        P_FLOAT("Star Cull Edge Margin (deg)", "Star Culling", 5.0f, 0.0f, 45.0f),
+        P_ENUM("Star Dome", "Star Culling", 0.0f, "Full Dome|Upper Dome|Lower Dome|Custom Region"),
+        P_FLOAT("Custom Min Elevation (deg)", "Star Culling", -90.0f, -90.0f, 90.0f),
+        P_FLOAT("Custom Max Elevation (deg)", "Star Culling", 90.0f, -90.0f, 90.0f),
+        P_FLOAT("Custom Azimuth Center (deg, 0 = +Z, 90 = +X)", "Star Culling", 0.0f, -180.0f, 180.0f),
+        P_FLOAT("Custom Azimuth Width (deg, 360 = all)", "Star Culling", 360.0f, 1.0f, 360.0f),
+        P_FLOAT("Dome Edge Feather (deg, soft fade past the border)", "Star Culling", 5.0f, 0.0f, 45.0f),
 };
+
+
+
+
 static_assert(sizeof(kSkyParams) / sizeof(kSkyParams[0]) == SKY_PARAM_COUNT, "SkyParam enum and kSkyParams are out of sync");
 
 static const GhostModType kTypes[GHOST_MOD_COUNT] =
@@ -481,8 +503,120 @@ bool GhostSky_CelestialLight(const GhostModEntity& e, bool moon, GhostVec3& trav
     return true;
 }
 
+// true = the cone (axis dir, angular radius) may touch the view frustum. false = completely outside.
+static bool Sky_ConeVisible(const GhostSkyView& v, const GhostVec3& d, float radRad, float marginRad)
+{
+    const float r = radRad + marginRad;
+    if (r >= 1.45f) return true;                                   // ~83 deg: practically everything
+    const float vx = d.x * v.right[0] + d.y * v.right[1] + d.z * v.right[2];
+    const float vy = d.x * v.up[0] + d.y * v.up[1] + d.z * v.up[2];
+    const float vz = d.x * v.fwd[0] + d.y * v.fwd[1] + d.z * v.fwd[2];
+    const float s = sinf(r);
+    const float lx = 1.0f / sqrtf(1.0f + v.tanX * v.tanX);
+    const float ly = 1.0f / sqrtf(1.0f + v.tanY * v.tanY);
+    if ((-vx + v.tanX * vz) * lx < -s) return false;               // right plane
+    if ((vx + v.tanX * vz) * lx < -s) return false;               // left plane
+    if ((-vy + v.tanY * vz) * ly < -s) return false;               // top plane
+    if ((vy + v.tanY * vz) * ly < -s) return false;               // bottom plane
+    return true;
+}
+
+// Angle (rad) where pow(cos a, n) * G drops below 1%
+static float Sky_GlowRadius(float G, float n)
+{
+    const float cut = 0.01f;
+    if (G <= cut || n <= 0.0f) return 0.0f;
+    const float c = powf(cut / G, 1.0f / n);
+    return acosf(c < 0.0f ? 0.0f : (c > 1.0f ? 1.0f : c));
+}
+
+// Angle (rad) where the glare's long soft tail drops below ~2% alpha
+static float Sky_GlareRadius(float str, float sizeRad, float over, float look, float opacity)
+{
+    const float K = str * (1.0f + 1.2f * look) * over * opacity;   // brightest the glare can get
+    if (K <= 0.0f) return 0.0f;
+    const float thr = 0.02f / K;
+    if (thr >= 1.25f) return 0.0f;
+    const float x1 = sqrtf(fmaxf(0.5f / thr - 1.0f, 0.0f) / 14.0f);   // 1/(1+14x^2) tail
+    const float x2 = sqrtf(fmaxf(logf(2.0f / thr) / 6.0f, 0.0f));     // gaussian core
+    return fminf(fmaxf(x1, x2) * sizeRad, 1.5f);
+}
+
+
+// Star dome region. Elevation = asin(dir.y). Azimuth = atan2(dir.x, dir.z), same convention as the engine's yaw.
+struct SkyDome { float eLo, eHi, azC, azHalf, feather; bool full; };
+
+static SkyDome Sky_MakeDome(int mode, float eMinDeg, float eMaxDeg, float azCDeg, float azWDeg, float featherDeg)
+{
+    const float d2r = GHOST_PI / 180.0f;
+    float lo = -90.0f, hi = 90.0f, w = 360.0f, ac = 0.0f;
+    if (mode == 1) lo = 0.0f;                                     // upper dome
+    else if (mode == 2) hi = 0.0f;                                // lower dome
+    else if (mode == 3)                                           // custom region
+    {
+        lo = fminf(eMinDeg, eMaxDeg); hi = fmaxf(eMinDeg, eMaxDeg);
+        w = azWDeg; ac = azCDeg;
+    }
+    SkyDome r;
+    r.eLo = lo * d2r; r.eHi = hi * d2r;
+    r.azC = ac * d2r;
+    r.azHalf = (w >= 359.5f) ? 3.2f : w * 0.5f * d2r;             // >= pi means "every azimuth"
+    r.feather = featherDeg * d2r;
+    r.full = r.eLo <= -GHOST_PI * 0.5f + 1e-3f && r.eHi >= GHOST_PI * 0.5f - 1e-3f && r.azHalf >= GHOST_PI;
+    return r;
+}
+
+// d must be normalized. m = extra margin in radians.
+static bool Sky_InDome(const GhostVec3& d, const SkyDome& r, float m)
+{
+    const float yy = d.y < -1.0f ? -1.0f : (d.y > 1.0f ? 1.0f : d.y);
+    const float el = asinf(yy);
+    if (el < r.eLo - m || el > r.eHi + m) return false;
+    if (r.azHalf < GHOST_PI)
+    {
+        const float cosEl = sqrtf(d.x * d.x + d.z * d.z);
+        if (cosEl > 1e-4f)                                        // azimuth is undefined at the poles: always inside
+        {
+            float da = fabsf(atan2f(d.x, d.z) - r.azC);
+            da = fmodf(da, 2.0f * GHOST_PI);
+            if (da > GHOST_PI) da = 2.0f * GHOST_PI - da;
+            if (da > r.azHalf + m / fmaxf(cosEl, 0.1f)) return false;   // azimuth degrees shrink toward the poles
+        }
+    }
+    return true;
+}
+
+// true = some part of the dome region may be inside the camera frustum.
+// A 21x21 grid of frustum directions is tested against the region; the margin includes the grid spacing, so it is conservative.
+static bool Sky_DomeVisible(const GhostSkyView& v, const SkyDome& r, float marginRad)
+{
+    if (r.full) return true;
+    const int G = 21;
+    const float slack = 0.75f * atanf(fmaxf(v.tanX, v.tanY) * (2.0f / (float)(G - 1)));
+    const float m = marginRad + r.feather + slack;
+    if (m >= 1.4f) return true;
+    for (int j = 0; j < G; j++)
+        for (int i = 0; i < G; i++)
+        {
+            const float sx = v.tanX * (2.0f * (float)i / (float)(G - 1) - 1.0f);
+            const float sy = v.tanY * (2.0f * (float)j / (float)(G - 1) - 1.0f);
+            GhostVec3 d(v.right[0] * sx + v.up[0] * sy + v.fwd[0],
+                v.right[1] * sx + v.up[1] * sy + v.fwd[1],
+                v.right[2] * sx + v.up[2] * sy + v.fwd[2]);
+            if (Sky_InDome(d.Normalize(), r, m)) return true;
+        }
+    return false;
+}
+
+
+
+
+
+
+
 int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>& textures,
-    float dayScroll, float nightScroll, float cloudU, float cloudV, float timeSec, GhostSkyDraw out[12])
+    float dayScroll, float nightScroll, float cloudU, float cloudV, float timeSec, GhostSkyDraw out[12],
+    const GhostSkyView* view)
 {
     if (e.values.size() < (size_t)GhostMods_ValueCount(GHOST_MOD_SKY)) return 0;
     auto V = [&](int p) { return e.values[(size_t)GhostMods_ParamOffset(GHOST_MOD_SKY, p)]; };
@@ -505,6 +639,18 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
     const float dayAmt = Smooth(-tw, tw, elev);
     const float duskK = Sat(1.0f - fabsf(elev) / tw) * V(SKY_DUSK_STRENGTH);
     const float bright = V(SKY_BRIGHTNESS);
+    // ---- culling setup ----
+    const GhostSkyView* cv = (view && view->valid) ? view : nullptr;
+    const float cullMargin = V(SKY_CULL_MARGIN) * d2r;
+    auto cullOn = [&](int layerParam, int masterParam)             // layer enum: 0 use master, 1 cull, 2 never
+        {
+            const int m = (int)floorf(V(layerParam) + 0.5f);
+            if (m == 2) return false;
+            if (m == 1) return true;
+            return V(masterParam) > 0.5f;
+        };
+    auto offScreen = [&](bool on, const GhostVec3& dir, float radRad)
+        { return cv && on && !Sky_ConeVisible(*cv, dir, radRad, cullMargin); };
 
     float dz[3], dh[3], nz[3], nh[3], gr[3], dusk[3], sunC[3], moonC[3];
     C(SKY_DAY_ZENITH, dz); C(SKY_DAY_HORIZON, dh); C(SKY_NIGHT_ZENITH, nz); C(SKY_NIGHT_HORIZON, nh);
@@ -526,9 +672,19 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
     F4(7, moonC[0] * mi, moonC[1] * mi, moonC[2] * mi, V(SKY_GRAD_EXP));
     const float glowSize = V(SKY_SUN_GLOW_SIZE) < 0.005f ? 0.005f : V(SKY_SUN_GLOW_SIZE);
     F4(8, V(SKY_SUN_GLOW), 2.0f / glowSize, V(SKY_SUN_INTENSITY), bright);
-    const float sunVis  = V(SKY_HIDE_SUN)  > 0.5f ? HideWindowVis(t, V(SKY_HIDE_SUN_START),  V(SKY_HIDE_SUN_END),  V(SKY_HIDE_FADE)) : 1.0f;
+      const float sunVis  = V(SKY_HIDE_SUN)  > 0.5f ? HideWindowVis(t, V(SKY_HIDE_SUN_START),  V(SKY_HIDE_SUN_END),  V(SKY_HIDE_FADE)) : 1.0f;
     const float moonVis = V(SKY_HIDE_MOON) > 0.5f ? HideWindowVis(t, V(SKY_HIDE_MOON_START), V(SKY_HIDE_MOON_END), V(SKY_HIDE_FADE)) : 1.0f;
-    F4(12, 0.0f, V(SKY_SHOW_GROUND) > 0.5f ? 1.0f : 0.0f, sunVis, moonVis);
+
+    // disc + glow live in the gradient pass: culling = telling the shader to skip that math (sky[12].z / .w = 0)
+    float sunVisG = sunVis, moonVisG = moonVis;
+    {
+        const float sunR  = fmaxf(V(SKY_SUN_SIZE) * d2r,  Sky_GlowRadius(V(SKY_SUN_GLOW) * bright, 2.0f / glowSize));
+        const float moonR = fmaxf(V(SKY_MOON_SIZE) * d2r, Sky_GlowRadius(V(SKY_MOON_GLOW) * fmaxf(mi, 0.0f) * bright,
+                                                                         2.0f / fmaxf(V(SKY_MOON_GLOW_SIZE), 0.005f)));
+        if (offScreen(cullOn(SKY_CULL_SUN_DISC,  SKY_CULL_SUN),  sunDir,  sunR))  sunVisG  = 0.0f;
+        if (offScreen(cullOn(SKY_CULL_MOON_DISC, SKY_CULL_MOON), moonDir, moonR)) moonVisG = 0.0f;
+    }
+    F4(12, 0.0f, V(SKY_SHOW_GROUND) > 0.5f ? 1.0f : 0.0f, sunVisG, moonVisG);
 
     auto texId = [&](int p) { const int x = (int)floorf(V(p) + 0.5f); return (x > 0 && x < (int)textures.size()) ? x : 0; };
     const bool  bodyOn = V(SKY_BODY_ON) > 0.5f;
@@ -610,10 +766,13 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
             return &d;
         };
 
-    auto glare = [&](int kind, int strP, int sizeP, int overP, int lookP, int colP, int opP, const GhostVec3& dir, float weight)
+    auto glare = [&](int kind, int strP, int sizeP, int overP, int lookP, int colP, int opP,
+        const GhostVec3& dir, float weight, bool cull)
         {
             const float str = V(strP) * weight;
             if (str <= 0.002f || n >= 12) return;
+            if (cull && cv && !Sky_ConeVisible(*cv, dir,
+                Sky_GlareRadius(str, V(sizeP) * d2r, V(overP), V(lookP), V(opP)), cullMargin)) return;
             GhostSkyDraw& d = out[n];
             memcpy(d.sky, common, sizeof common);
             float* L = d.sky;
@@ -647,7 +806,14 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
     if (V(SKY_STAR_ON) > 0.5f)
     {
         const float sop = V(SKY_STAR_OPACITY) * nightW;
-        if (sop > 0.002f && n < 12)
+
+        const SkyDome dome = Sky_MakeDome((int)floorf(V(SKY_STAR_DOME) + 0.5f),
+            V(SKY_STAR_ELEV_MIN), V(SKY_STAR_ELEV_MAX), V(SKY_STAR_AZ_CENTER), V(SKY_STAR_AZ_WIDTH), V(SKY_STAR_DOME_FEATHER));
+        bool starsCulled = false;
+        if (cv && V(SKY_STAR_CULL) > 0.5f && sop > 0.002f)
+            starsCulled = !Sky_DomeVisible(*cv, dome, V(SKY_STAR_CULL_MARGIN) * d2r);
+
+        if (sop > 0.002f && n < 12 && !starsCulled)
         {
             GhostSkyDraw& d = out[n];
             memcpy(d.sky, common, sizeof common);
@@ -675,6 +841,10 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
             L[15 * 4 + 0] = V(SKY_CLOUD_TILING);
             L[15 * 4 + 1] = V(SKY_CLOUD_HORIZON);
             L[15 * 4 + 2] = starHide;
+            L[8 * 4 + 0] = dome.eLo; L[8 * 4 + 1] = dome.eHi;          // star pass does not use the sun-glow slot, so it carries the dome
+            L[8 * 4 + 2] = dome.azC; L[8 * 4 + 3] = dome.azHalf;
+            L[13 * 4 + 3] = dome.feather;
+            L[15 * 4 + 3] = dome.full ? 0.0f : 1.0f;                   // 1 = the shader applies the region
             d.textureId = starHide > 0.002f ? starCloudTex : 0;
             n++;
         }
@@ -683,8 +853,27 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
     const float sunW = Smooth(-0.2f, 0.05f, elev) * sunVis;
     const float moonW = Smooth(0.2f, -0.05f, elev) * moonVis;
 
+    // ---- per-layer culling decisions ----
+    auto spriteRad = [&](int sizeP, int hsP, int hoP)             // matches the quad extent in SkyPS (kind 2 / 3)
+        {
+            const float ext = fmaxf(1.0f, 1.0f - V(hoP) + fmaxf(V(hsP), 0.005f)) + 0.02f;
+            return atanf(ext * tanf(V(sizeP) * 0.5f * d2r));
+        };
+    const bool sunTexCulled = offScreen(cullOn(SKY_CULL_SUN_TEX, SKY_CULL_SUN), sunDir,
+        spriteRad(SKY_SUN_TEX_SIZE, SKY_SUN_HALO_SIZE, SKY_SUN_HALO_OVERLAP));
+    const bool moonTexCulled = offScreen(cullOn(SKY_CULL_MOON_TEX, SKY_CULL_MOON), moonDir,
+        spriteRad(SKY_MOON_TEX_SIZE, SKY_MOON_HALO_SIZE, SKY_MOON_HALO_OVERLAP));
+    const bool bodyCulled = offScreen(cullOn(SKY_CULL_SUN_BODY, SKY_CULL_SUN), sunDir,
+        atanf(1.225f * tanf(V(SKY_BODY_SIZE) * 0.5f * d2r)));   // shader discards at r^2 > 1.5
+    const bool sunGlareCull = cullOn(SKY_CULL_SUN_GLARE, SKY_CULL_SUN);
+    const bool moonGlareCull = cullOn(SKY_CULL_MOON_GLARE, SKY_CULL_MOON);
+
     sprite(2, SKY_SUN_TEX, SKY_SUN_TEX_SIZE, SKY_SUN_TEX_BRIGHT, SKY_SUN_TEX_ROT, SKY_SUN_TEX_BLACK,
-        SKY_SUN_TEX_OPACITY, SKY_SUN_HALO, SKY_SUN_HALO_SIZE, SKY_SUN_HALO_OVERLAP, SKY_SUN_HALO_COLOR, sunDir, sunW);
+        SKY_SUN_TEX_OPACITY, SKY_SUN_HALO, SKY_SUN_HALO_SIZE, SKY_SUN_HALO_OVERLAP, SKY_SUN_HALO_COLOR,
+        sunDir, sunTexCulled ? 0.0f : sunW);                      // weight 0 = sprite() skips the draw
+
+
+
 
     if (bodyOn && sunW > 0.002f)                                  // sun body: plasma, volume, refraction, caustics, subsurface
     {
@@ -719,7 +908,9 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
     }
 
     GhostSkyDraw* moonD = sprite(3, SKY_MOON_TEX, SKY_MOON_TEX_SIZE, SKY_MOON_TEX_BRIGHT, SKY_MOON_TEX_ROT, SKY_MOON_TEX_BLACK,
-        SKY_MOON_TEX_OPACITY, SKY_MOON_HALO, SKY_MOON_HALO_SIZE, SKY_MOON_HALO_OVERLAP, SKY_MOON_HALO_COLOR, moonDir, moonW);
+        SKY_MOON_TEX_OPACITY, SKY_MOON_HALO, SKY_MOON_HALO_SIZE, SKY_MOON_HALO_OVERLAP, SKY_MOON_HALO_COLOR,
+        moonDir, moonTexCulled ? 0.0f : moonW);
+
     if (moonD)                                                    // eclipse / phase cutoff
     {
         float* L = moonD->sky;
@@ -733,9 +924,9 @@ int GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>&
     auto glares = [&](float k)
         {
             glare(6, SKY_SUN_GLARE, SKY_SUN_GLARE_SIZE, SKY_SUN_GLARE_OVEREXP, SKY_SUN_GLARE_LOOK, SKY_SUN_GLARE_COLOR,
-                SKY_SUN_GLARE_OPACITY, sunDir, sunW * k);
+                SKY_SUN_GLARE_OPACITY, sunDir, sunW * k, sunGlareCull);
             glare(7, SKY_MOON_GLARE, SKY_MOON_GLARE_SIZE, SKY_MOON_GLARE_OVEREXP, SKY_MOON_GLARE_LOOK, SKY_MOON_GLARE_COLOR,
-                SKY_MOON_GLARE_OPACITY, moonDir, moonW * (1.0f - 0.8f * cover) * k);
+                SKY_MOON_GLARE_OPACITY, moonDir, moonW * (1.0f - 0.8f * cover) * k, moonGlareCull);
         };
     if (glareBehind) glares(1.0f);
 

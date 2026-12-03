@@ -70,6 +70,7 @@ static GhostWorldCfg   g_world;
 static GhostWorldStats g_wstats;
 struct ProbeRt { int slot = -1; unsigned int sig = 0; float stable = 0.0f, timer = 0.0f; bool dirty = true, request = false, seen = false; };
 static std::map<int, ProbeRt> g_probeRt;                   // key = volume id
+static int g_terrSingle = 0, g_terrMulti = 0, g_terrBlocked = 0;     // terrain cells drawn single-pass / multi-pass / forced multi-pass
 
 // ---------------- frame stats ----------------
 static_assert(GP_COUNT == 12, "GhostFrameStatsInfo::seg must match GP_COUNT");
@@ -3339,6 +3340,7 @@ static void OverlayStats(unsigned int rw, unsigned int rh, bool editing, float r
         SAdd(L, 0, " objects %d   culled: frustum %d  dist %d  occl %d", f.objects, f.objectsCulled, f.objectsDistCulled, f.objectsOccluded);
         SAdd(L, 0, " lights %d/%d", f.lightsActive, f.lights);
         SAdd(L, 0, " land cells %d  resident %d  drawn %d  unique %dk tris", f.cells, f.cellsResident, f.cellsDrawn, f.landTris / 1000);
+        SAdd(L, 0, " terrain cells: %d single-pass, %d multi-pass%s", g_terrSingle, g_terrMulti, g_terrBlocked > 0 ? "  (some layers use emissive/other maps/non-UV mapping: kept multi-pass)" : "");
         if (f.landTris > 0 && f.catTris[GDC_LAND] > f.landTris + f.landTris / 2)
             SAdd(L, 2, "   land really drawn: %dk tris = %.1fx (each material layer redraws it)", f.catTris[GDC_LAND] / 1000, (float)f.catTris[GDC_LAND] / (float)f.landTris);
         SAdd(L, 0, " textures %d (%.0f MB)  render %dx%d (%.0f%%)  foliage %d/%d", f.textures, f.textureMB, f.renderW, f.renderH, f.renderScale * 100.0f, f.foliageInstancesDrawn, f.foliageInstances);
@@ -3831,7 +3833,65 @@ static void UpdateDynamicRes(float dt)
     g_wstats.renderScale = g_dynScale;
 }
 
+// ============================================================
+//  Single-pass terrain
+// ============================================================
+static float TerrLin(float v) { return powf(v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v), 2.2f); }
 
+// The blend supports: Mesh UV mapping, base texture + tint, metallic / roughness / specular, a normal map.
+// Anything else on a layer keeps that cell on the old multi-pass path.
+static bool TerrainSinglePassOK(const GhostObject& o)
+{
+    const int n = o.tileMap.layerCount;
+    for (int l = 0; l < n && l < GHOST_TILEMAP_MAX_LAYERS; l++)
+    {
+        const GhostMaterial& m = o.faces[l];
+        if (m.mapMode != 0) return false;
+        if (m.emissiveStrength > 0.001f && (m.emissive[0] + m.emissive[1] + m.emissive[2]) > 0.003f) return false;
+        if (fabsf(m.wpoSway) > 0.0001f || fabsf(m.anisotropy) > 0.001f || m.sssAmount > 0.001f || m.sssTransmission > 0.001f) return false;
+        for (int k = 0; k < GHOST_MAP_COUNT; k++)
+            if (k != GHOST_MAP_NORMAL && m.maps[k].textureId > 0) return false;
+    }
+    return true;
+}
+
+static void FillTerrainCB(GhostObjectCB& cb, const GhostObject& o, const TileInst& T, const GhostMat4& model,
+    const GhostMat4& view, const GhostMat4& proj, bool selected, int nLayers)
+{
+    const float d2r = GHOST_PI / 180.0f;
+    cb.model = model; cb.view = view; cb.proj = proj;
+    cb.color[0] = cb.color[1] = cb.color[2] = cb.color[3] = 1.0f;         // per-layer tints live in terrL
+    cb.useVertexColor = 0.0f;
+    cb.pad[0] = selected ? 1.0f : 0.0f;
+    cb.pad[2] = o.receiveShadows ? 0.0f : 1.0f;
+    cb.uvParams[0] = cb.uvParams[1] = 1.0f;
+    cb.pbr[1] = 0.6f; cb.pbr[2] = 0.5f; cb.pbr[7] = 1.0f;                // PBR on, the layer table supplies the values
+    cb.mapUV[0] = cb.mapUV[1] = 1.0f;                                    // the tangent frame uses the plain terrain UV
+    cb.surfA[0] = 1.0f; cb.surfA[1] = 1.5f;                              // two sided, IOR 1.5
+    cb.opacityP[0] = 1.0f; cb.opacityP[1] = (float)ShadowLightSelector(o);
+    cb.tileP[0] = (float)T.splatA; cb.tileP[1] = (float)T.splatB;
+    cb.tileP[3] = o.tileMap.flatShade ? 1.0f : 0.0f;
+    cb.tileP[4] = (float)o.tileMap.gridX; cb.tileP[5] = (float)o.tileMap.gridY;
+    cb.terrP[0] = (float)nLayers;
+
+    const int texN = (int)g_scene.textures.size();
+    auto okTex = [&](int t) { return (t > 0 && t < texN && t < (int)GHOST_MAX_TEXTURES) ? t : 0; };
+    auto c01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+    for (int l = 0; l < nLayers && l < (int)GHOST_TERRAIN_LAYERS; l++)
+    {
+        const GhostMaterial& m = o.faces[l];
+        const GhostMapParams& np = m.maps[GHOST_MAP_NORMAL];
+        const float rot = m.rotationDeg * d2r;
+        float* a = cb.terrL[l * 4 + 0]; float* b = cb.terrL[l * 4 + 1];
+        float* c = cb.terrL[l * 4 + 2]; float* d = cb.terrL[l * 4 + 3];
+        a[0] = (float)okTex(m.textureId); a[1] = m.tiling[0]; a[2] = m.tiling[1];
+        a[3] = (float)((m.wrap ? 1 : 0) | (m.filter ? 2 : 0) | (np.invert ? 4 : 0));
+        b[0] = m.offset[0]; b[1] = m.offset[1]; b[2] = cosf(rot); b[3] = sinf(rot);
+        c[0] = TerrLin(m.tint[0]); c[1] = TerrLin(m.tint[1]); c[2] = TerrLin(m.tint[2]); c[3] = c01(m.metallic);
+        d[0] = m.roughness < 0.06f ? 0.06f : (m.roughness > 1.0f ? 1.0f : m.roughness);
+        d[1] = c01(m.specular); d[2] = (float)okTex(np.textureId); d[3] = np.amount;
+    }
+}
 
 // The sky and every object, drawn with the given camera into whatever target is currently set.
 // Used by the viewports and by Reflection Capture. slot = the next free draw slot (in / out).
@@ -3841,12 +3901,20 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
     const float d2r = GHOST_PI / 180.0f;
     GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_SKY);
 
+    GhostSkyView skyView = {};
+    skyView.right[0] = view.m[0][0]; skyView.right[1] = view.m[0][1]; skyView.right[2] = view.m[0][2];
+    skyView.up[0] = view.m[1][0]; skyView.up[1] = view.m[1][1]; skyView.up[2] = view.m[1][2];
+    skyView.fwd[0] = view.m[2][0]; skyView.fwd[1] = view.m[2][1]; skyView.fwd[2] = view.m[2][2];
+    skyView.tanX = proj.m[0][0] > 1e-4f ? 1.0f / proj.m[0][0] : 100.0f;   // m[0][2] jitter is ignored, the margin covers it
+    skyView.tanY = proj.m[1][1] > 1e-4f ? 1.0f / proj.m[1][1] : 100.0f;
+    skyView.valid = 1;
+
     for (const GhostModEntity& m : g_scene.mods)
     {
         if (preview || m.typeId != GHOST_MOD_SKY) continue;
         GhostSkyDraw draws[12];
         const int n = GhostSky_Build(m, g_scene.textures, g_skyScroll[0], g_skyScroll[1],
-            g_cloudScroll[0], g_cloudScroll[1], g_timeSec, draws);
+            g_cloudScroll[0], g_cloudScroll[1], g_timeSec, draws, &skyView);   // <-- new last argument
         for (int i = 0; i < n && slot < MAX_SCENE_OBJECTS; i++)
         {
             GhostObjectCB cb = {};
@@ -3908,6 +3976,28 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
             const int passes = (layers > 1 && T.splatA <= 0) ? 1 : layers;   // no weight map (yet): layer 0 only
             GhostDrawStats_Cur().cat = GDC_LAND;
             const int meshSlot = DrawMeshOf(o);
+            // ---- single pass: all painted layers in one draw ----
+            const unsigned int layerBits = (1u << layers) - 1u;
+            const bool wantSingle = g_world.terrainSinglePass && layers > 1 && T.splatA > 0 && (T.usedMask & layerBits & ~1u) != 0;
+            if (wantSingle && !TerrainSinglePassOK(o)) { if (!g_inProbeCapture) g_terrBlocked++; }
+            else if (wantSingle)
+            {
+                int nUsed = 1;                                          // highest painted layer + 1 (unpainted layers cost nothing)
+                for (int l = 1; l < layers; l++) if (T.usedMask & (1u << l)) nUsed = l + 1;
+                if (slot < MAX_SCENE_OBJECTS)
+                {
+                    GhostObjectCB cb = {};
+                    FillTerrainCB(cb, o, T, model, view, proj, selected, nUsed);
+                    GhostUpdateObjectCB(g_pipeline, slot, &cb);
+                    for (const TileRun& r : runs)
+                        GhostDrawMesh(g_rhi, g_pipeline, meshSlot, slot, 0, r.first, r.count, false, false);   // t0 = the 1x1 white texture
+                    slot++;
+                }
+                if (!g_inProbeCapture) g_terrSingle++;
+                GhostDrawStats_Cur().cat = GDC_OBJECT;
+                continue;
+            }
+            if (!g_inProbeCapture) g_terrMulti++;
             for (int L = 0; L < passes && slot < MAX_SCENE_OBJECTS; L++)
             {
                 if (L > 0 && L < 32 && (T.usedMask & (1u << L)) == 0) continue;   // nothing painted on this layer
@@ -5570,6 +5660,7 @@ static void UpdateTileMaps()
 
     GhostWorldStats& st = g_wstats;
     st.cells = st.resident = st.starved = st.loadsLast = st.cellsDrawn = 0;
+    g_terrSingle = g_terrMulti = g_terrBlocked = 0;
     st.bandsDrawn = st.bandsCulled = st.trisDrawn = st.objectsCulled = st.objectsOccluded = st.objectsDistCulled = 0;     // the draw code accumulates these during the frame
 
     struct Cell { GhostObject* o; TileInst* ti; bool forced; bool want; };

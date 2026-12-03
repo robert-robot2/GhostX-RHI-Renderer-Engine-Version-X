@@ -49,6 +49,14 @@ enum SkyParam
     SKY_STAR_ON, SKY_STAR_OPACITY, SKY_STAR_BRIGHT, SKY_STAR_DENSITY, SKY_STAR_SIZE,
     SKY_STAR_CLUSTER, SKY_STAR_CLUSTER_SCALE, SKY_STAR_COLOR,
     SKY_STAR_SPARKLE, SKY_STAR_SPARKLE_SPEED, SKY_STAR_GLARE, SKY_STAR_RAYS, SKY_GLARE_BLEED, SKY_CLOUD_HIDE_STARS,
+    // ---- Sky Culling (append only, keeps old scene files valid) ----
+    SKY_CULL_SUN, SKY_CULL_MOON, SKY_CULL_MARGIN,
+    SKY_CULL_SUN_DISC, SKY_CULL_SUN_TEX, SKY_CULL_SUN_BODY, SKY_CULL_SUN_GLARE,
+    SKY_CULL_MOON_DISC, SKY_CULL_MOON_TEX, SKY_CULL_MOON_GLARE,
+    // ---- Star culling + dome region (Phase 2, append only) ----
+    SKY_STAR_CULL, SKY_STAR_CULL_MARGIN,
+    SKY_STAR_DOME, SKY_STAR_ELEV_MIN, SKY_STAR_ELEV_MAX,
+    SKY_STAR_AZ_CENTER, SKY_STAR_AZ_WIDTH, SKY_STAR_DOME_FEATHER,
     SKY_PARAM_COUNT
 };
 
@@ -78,8 +86,17 @@ struct GhostSkyDraw { float sky[64]; int textureId; };
 
 
 // Up to 10 draws: gradient, night layer, stars, sun, sun body, moon, glares, day layer, clouds
+// Camera info the sky needs to cull sun / moon passes (filled by DrawSceneColor)
+struct GhostSkyView
+{
+    float right[3], up[3], fwd[3];   // camera axes in world space
+    float tanX, tanY;                // tan of the half FOV
+    int   valid;
+};
+
 int   GhostSky_Build(const GhostModEntity& e, const std::vector<GhostTextureInfo>& textures,
-    float dayScrollDeg, float nightScrollDeg, float cloudU, float cloudV, float timeSec, GhostSkyDraw out[12]);
+    float dayScrollDeg, float nightScrollDeg, float cloudU, float cloudV, float timeSec, GhostSkyDraw out[12],
+    const GhostSkyView* view = nullptr);     // null = no culling (old behaviour)
 
 void  GhostSky_CloudSpeeds(const GhostModEntity& e, float& uPerSec, float& vPerSec);
 

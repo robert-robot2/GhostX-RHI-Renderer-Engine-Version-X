@@ -21,6 +21,8 @@ cbuffer MVPBuffer : register(b0)          // the full object layout (same as Obj
     float4 tileP[2];      // Tile Map data (the PS reads it). Kept here so the layout lines up
     float4 sssP;          // ADD THIS: the C++ struct has it before foliP
     float4 foliP[3];      // foliage: [0] flags, color variation, cols, rows / [1] anim fps, mesh min Y, mesh height, normal-up / [2] fade start, fade end
+    float4 terrP;
+    float4 terrL[32];
 };
 
 Texture2D    gTex[256] : register(t0, space1);

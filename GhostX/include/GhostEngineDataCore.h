@@ -4229,7 +4229,7 @@ void GhostEngine_GetWorldSettings(GhostWorldInfo* out)
     *out = { c.streaming, c.lod, c.cull, c.showCells, c.maxLoads, c.loadDist, c.unloadPad, c.msBudget, c.lodDist1, c.lodDist2, c.farPlane, c.nearPlane,
              c.fovOverride, c.cullMarginDeg, c.landCullMode, c.landCullPad, c.landCullSafe, c.landDrawDist, c.lodBias, c.lodForce,
              c.objDrawDist, c.objFadeLen, c.occlusion, c.occMinDist, c.occMargin, c.dynRes, c.dynTargetFps, c.dynMin, c.dynMax,c.fxInEditor, c.aniso, c.texMip, c.lightQuality, c.reflQuality,
-             c.shadowQuality, c.aoQuality, c.giQuality, c.shaftQuality, c.lensQuality, c.ssrQuality, c.shadowCull };
+             c.shadowQuality, c.aoQuality, c.giQuality, c.shaftQuality, c.lensQuality, c.ssrQuality, c.shadowCull, c.terrainSinglePass };
 }
 
 void GhostEngine_SetWorldSettings(const GhostWorldInfo* in)
@@ -4250,6 +4250,7 @@ void GhostEngine_SetWorldSettings(const GhostWorldInfo* in)
     c.shadowQuality = in->shadowQuality; c.aoQuality = in->aoQuality; c.giQuality = in->giQuality;
     c.shaftQuality = in->shaftQuality;   c.lensQuality = in->lensQuality; c.ssrQuality = in->ssrQuality;
     c.shadowCull = in->shadowCull;
+    c.terrainSinglePass = in->terrainSinglePass;
     GhostWorld_Sanitize(c);
     g_world = c;
     GhostWorld_Save(c);

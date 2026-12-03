@@ -107,6 +107,8 @@ cbuffer ObjectBuffer : register(b0)       // same layout as MVPBuffer in GhostVS
     float4 tileP[2];                      // Tile Map: [0] x weight texture A, y weight texture B, z layer of this pass / [1] x gridX, y gridY, z 1 = checker look
     float4 sssP;                          // x transmission, y density, z min thickness
     float4 foliP[3];      // foliage: [1].w = normal-up blend (0 for everything else)
+    float4 terrP;         // x = layers in use (> 0 = single-pass terrain)
+    float4 terrL[32];     // per layer: [0] tex id, tiling u v, flags / [1] offset u v, cos, sin / [2] linear tint rgb, metallic / [3] roughness, specular, normal tex id, normal amount
 };
 
 Texture2D gTex[1024] : register(t0, space1);   // linear views, indexed by texture id
@@ -678,6 +680,65 @@ float4 SSRTrace(float3 posW, float3 Rw, float3 Nw, float rough, float2 pixelPos)
     return float4(min(c, 32.0f), conf);
 }
 
+// ============================================================
+//  Single-pass terrain: every material layer blended by the weight map, lit once
+// ============================================================
+static const float TERR_MIN_W = 0.01f;       // layers under 1% at a pixel are skipped
+
+float4 TerrSample(Texture2D t, float2 uv, float2 dx, float2 dy, int flags)    // flags: bit0 clamp, bit1 point
+{
+    const bool clampM = (flags & 1) != 0;
+    if ((flags & 2) != 0)
+        return clampM ? t.SampleGrad(sPtClamp, uv, dx, dy) : t.SampleGrad(sPtWrap, uv, dx, dy);
+    return AnisoGrad(t, uv, dx, dy, clampM);
+}
+
+void TerrainBlend(float2 rawUV, float2 rdx, float2 rdy,
+    out float3 albedo, out float metal, out float rough, out float spec, out float3 tn, out float anyN)
+{
+    albedo = float3(0.0f, 0.0f, 0.0f); metal = 0.0f; rough = 0.0f; spec = 0.0f;
+    tn = float3(0.0f, 0.0f, 0.0f); anyN = 0.0f;
+
+    const int    nL = min((int)(terrP.x + 0.5f), 8);
+    const float2 suv = float2(rawUV.x / tileP[1].x, 1.0f - rawUV.y / tileP[1].y);
+    const float4 sa = gTex[(int)(tileP[0].x + 0.5f)].SampleLevel(sLinClamp, suv, 0);          // weights of layers 0..3
+    float4 sb = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (nL > 4) sb = gTex[(int)(tileP[0].y + 0.5f)].SampleLevel(sLinClamp, suv, 0);           // layers 4..7
+
+    float wsum = 0.0f;
+    [loop] for (int i = 0; i < nL; i++)
+    {
+        const float w = (i < 4) ? sa[i & 3] : sb[(i - 4) & 3];
+        if (w < TERR_MIN_W) continue;
+
+        const float4 a = terrL[i * 4 + 0], b = terrL[i * 4 + 1], c = terrL[i * 4 + 2], d = terrL[i * 4 + 3];
+        const int    fl = (int)(a.w + 0.5f);
+        const float2 til = a.yz;
+        const float2 uv = Rot2((rawUV - 0.5f) * til, b.z, b.w) + 0.5f + b.xy;
+        const float2 dx = Rot2(rdx * til, b.z, b.w), dy = Rot2(rdy * til, b.z, b.w);
+
+        const float3 tx = TerrSample(gTex[(int)(a.x + 0.5f)], uv, dx, dy, fl).rgb;           // linear view: decode the sRGB ourselves
+        albedo += w * (pow(max(tx, 0.0f), 2.2f) * c.rgb);
+        metal += w * c.w;
+        rough += w * d.x;
+        spec += w * d.y;
+
+        const int ntex = (int)(d.z + 0.5f);
+        if (ntex > 0)
+        {
+            float3 nt = TerrSample(gTex[ntex], uv, dx, dy, fl).rgb * 2.0f - 1.0f;
+            if ((fl & 4) != 0) nt.y = -nt.y;                                                  // flip green
+            const float2 nxy = Rot2(nt.xy * d.w, b.z, -b.w);                                  // back from texture axes to the terrain's
+            tn += w * float3(nxy, max(nt.z, 1e-3f));
+            anyN = 1.0f;
+        }
+        else tn += w * float3(0.0f, 0.0f, 1.0f);
+        wsum += w;
+    }
+    const float inv = 1.0f / max(wsum, 1e-4f);                                                // renormalise after skipping tiny weights
+    albedo *= inv; metal *= inv; rough *= inv; spec *= inv; tn *= inv;
+}
+
 
 float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
 {
@@ -689,6 +750,8 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
     float3x3 tbn;
 
     const bool usePbr = pbrB.w > 0.5f;
+    const bool   terr = terrP.x > 0.5f;                     // single-pass terrain draw
+    const float2 tRdx = ddx(input.uv), tRdy = ddy(input.uv);   // gradients for the terrain layers (computed outside any branch)
     // ---- Object distance fade: opacityP.z = fade end distance (0 = off), opacityP.w = fade length. Dithered dissolve. ----
     if (opacityP.z > 0.0f)
     {
@@ -718,7 +781,7 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
     }
     // ---- Tile Map weight map: how much of this layer the pixel shows (layers are drawn as additive passes) ----
     float splatW = 1.0f;
-    if (tileP[0].x > 0.5f)
+    if (!terr && tileP[0].x > 0.5f)
     {
         const int    layerK = (int)(tileP[0].z + 0.5f);
         const int    sid = (int)((layerK < 4 ? tileP[0].x : tileP[0].y) + 0.5f);
@@ -751,7 +814,13 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
     else if (blend == 2) opacity = saturate(opacityP.x * MapValue(MAP_OPACITY, mu, 1.0f) * srcA);
 
     float3 albedo = pow(input.color.rgb, 2.2f) * texel.rgb;
-
+    float3 tAlb = float3(0.0f, 0.0f, 0.0f), tNrm = float3(0.0f, 0.0f, 1.0f);
+    float  tMet = 0.0f, tRgh = 0.6f, tSpc = 0.5f, tHasN = 0.0f;
+    if (terr)
+    {
+        TerrainBlend(input.uv, tRdx, tRdy, tAlb, tMet, tRgh, tSpc, tNrm, tHasN);
+        albedo = tAlb * pow(input.color.rgb, 2.2f);          // the colour is white unless the object is selected (orange tint)
+    }
     if (tileP[1].z > 0.5f)                // a Tile Map with no layers yet: checker and tile lines, so the tiles can be seen
     {
         albedo *= (((int)(floor(input.uv.x) + floor(input.uv.y)) & 1) != 0) ? 1.0f : 0.75f;
@@ -761,10 +830,10 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
     }
 
     // ---- surface values: slider, or the map ----
-    const float metallic = saturate(MapValue(MAP_METALLIC, mu, saturate(pbrA.x)));
-    const float rough = clamp(MapValue(MAP_ROUGHNESS, mu, pbrA.y), 0.06f, 1.0f);
+    const float metallic = terr ? saturate(tMet) : saturate(MapValue(MAP_METALLIC, mu, saturate(pbrA.x)));
+    const float rough = terr ? clamp(tRgh, 0.06f, 1.0f) : clamp(MapValue(MAP_ROUGHNESS, mu, pbrA.y), 0.06f, 1.0f);
     const float alpha = rough * rough;
-    const float specular = saturate(MapValue(MAP_SPECULAR, mu, saturate(pbrA.z)));
+    const float specular = terr ? saturate(tSpc) : saturate(MapValue(MAP_SPECULAR, mu, saturate(pbrA.z)));
     const float ao = saturate(MapValue(MAP_AO, mu, 1.0f));
     const float sssMask = MapValue(MAP_CUSTOM, mu, 1.0f);     // the Custom Data map masks both effects
     const float sss = surfB.w * sssMask;
@@ -781,7 +850,7 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
         nt = normalize(float3(nt.xy * maps[MAP_NORMAL].y, max(nt.z, 1e-3f)));
         N = normalize(mul(nt, tbn));
     }
-
+    if (terr && tHasN > 0.5f) N = normalize(mul(normalize(tNrm), tbn));
     float3 Tdir = normalize(tbn[0] - N * dot(tbn[0], N));
     if (usePbr && HasMap(MAP_TANGENT))
     {
@@ -1223,15 +1292,20 @@ float4 SkyPS(SkyPSInput input) : SV_TARGET
         float band = 1.0f - saturate(max(dyEff, 0.0f) / 0.45f);
         col = lerp(col, sky[4].rgb, saturate(sky[4].w * band * band * (0.35f + 0.65f * facing)));
 
-        float sd = dot(d, sky[0].xyz);
-        float sunDisc = smoothstep(0.0f, 0.08f, (sd - sky[5].w) / max(1.0f - sky[5].w, 1e-6f));
-        float glow = pow(saturate(sd), sky[8].y) * sky[8].x;
-        col += sky[5].rgb * (sunDisc * sky[8].z * sky[14].z + glow) * sky[12].z;
-
-        float md = dot(d, sky[6].xyz);
-        float moonDisc = smoothstep(0.0f, 0.1f, (md - sky[6].w) / max(1.0f - sky[6].w, 1e-6f));
-        float moonGlow = pow(saturate(md), sky[14].y) * sky[14].x * (1.0f - sky[0].w);   // glow only at night
-        col += sky[7].rgb * (moonDisc * sky[14].w + moonGlow) * sky[12].w;
+        if (sky[12].z > 0.001f)          // sun visible (hidden by time window or culled: skip all of it)
+        {
+            float sd = dot(d, sky[0].xyz);
+            float sunDisc = smoothstep(0.0f, 0.08f, (sd - sky[5].w) / max(1.0f - sky[5].w, 1e-6f));
+            float glow = pow(saturate(sd), sky[8].y) * sky[8].x;
+            col += sky[5].rgb * (sunDisc * sky[8].z * sky[14].z + glow) * sky[12].z;
+        }
+        if (sky[12].w > 0.001f)          // moon visible
+        {
+            float md = dot(d, sky[6].xyz);
+            float moonDisc = smoothstep(0.0f, 0.1f, (md - sky[6].w) / max(1.0f - sky[6].w, 1e-6f));
+            float moonGlow = pow(saturate(md), sky[14].y) * sky[14].x * (1.0f - sky[0].w);
+            col += sky[7].rgb * (moonDisc * sky[14].w + moonGlow) * sky[12].w;
+        }
 
         col = lerp(col, sky[3].rgb, groundAmt);
         return float4(saturate(col * sky[8].w), 1.0f);
@@ -1413,13 +1487,29 @@ float4 SkyPS(SkyPSInput input) : SV_TARGET
             const float  cdS = smoothstep(cutS, cutS + 0.4f, cvS) * smoothstep(0.0f, max(sky[15].y, 1e-3f), hC);
             cloudVis = 1.0f - saturate(cdS * sky[15].z);
         }
-
+        // ---- dome region + cheap early-outs (everything below is the expensive 27-cell loop) ----
+        float domeW = 1.0f;
+        if (sky[15].w > 0.5f)
+        {
+            const float fe = max(sky[13].w, 1e-4f);                                   // feather, radians
+            const float el = asin(clamp(d.y, -1.0f, 1.0f));
+            domeW = saturate(1.0f + (el - sky[8].x) / fe) * saturate(1.0f + (sky[8].y - el) / fe);
+            const float xzl = length(d.xz);
+            if (sky[8].w < 3.14159f && xzl > 1e-4f)                                   // azimuth sector
+            {
+                const float2 cdir = float2(sin(sky[8].z), cos(sky[8].z));
+                const float  da = acos(clamp(dot(d.xz / xzl, cdir), -1.0f, 1.0f));
+                domeW *= saturate(1.0f + (sky[8].w - da) / (fe / max(xzl, 0.1f)));
+            }
+        }
+        if (domeW <= 0.002f || cloudVis <= 0.002f || groundAmt >= 0.999f) return float4(0.0f, 0.0f, 0.0f, 0.0f);
         const float rcs = cos(sky[13].z), rsn = sin(sky[13].z);
         const float3 qs = float3(rcs * d.x - rsn * d.z, d.y, rsn * d.x + rcs * d.z);   // same turn as the night texture layer
         const float3 c0 = floor(qs * N);
         const float  R = 0.3f;                              // reach of halo / rays in cells (stays inside the 3x3x3 search)
         const float  pxC = dd * N * 1.2f;                     // one pixel, in cells
         float3 emit = float3(0.0f, 0.0f, 0.0f);
+        const float shellLo2 = (N - 0.5f) * (N - 0.5f), shellHi2 = (N + 0.5f) * (N + 0.5f);
 
         [loop] for (int k = -1; k <= 1; k++)
             [loop] for (int j = -1; j <= 1; j++)
@@ -1467,7 +1557,7 @@ float4 SkyPS(SkyPSInput input) : SV_TARGET
                 (core + glow * glareA * (0.35f + flare) + rays * rayA * (0.25f + flare));
         }
 
-        emit *= sky[9].rgb * sky[9].w * cloudVis;                // star colour * brightness * night fade * cloud cover
+        emit *= sky[9].rgb * sky[9].w * cloudVis * domeW;              // star colour * brightness * night fade * cloud cover + Dome Cull
         const float m = max(emit.r, max(emit.g, emit.b));
         const float a = saturate(m);                          // reads as additive: emit + background * (1 - a). HDR above 1 is kept
         return float4(emit / max(a, 1e-4f), a * (1.0f - groundAmt));

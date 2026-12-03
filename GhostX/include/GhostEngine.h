@@ -270,6 +270,7 @@ struct GhostWorldInfo
     int   aniso, texMip, lightQuality, reflQuality;
     int   shadowQuality, aoQuality, giQuality, shaftQuality, lensQuality, ssrQuality;   // NEW, appended at the end
     int shadowCull;
+    int   terrainSinglePass;
 };
 struct GhostWorldStatsInfo
 {

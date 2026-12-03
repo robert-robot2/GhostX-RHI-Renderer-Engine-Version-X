@@ -356,7 +356,7 @@ namespace GhostShell
         public int fxInEditor;
         public int aniso, texMip, lightQuality, reflQuality;
         public int shadowQuality, aoQuality, giQuality, shaftQuality, lensQuality, ssrQuality;
-        public int shadowCull;
+        public int shadowCull, terrainSinglePass;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct GhostWorldStatsInfo

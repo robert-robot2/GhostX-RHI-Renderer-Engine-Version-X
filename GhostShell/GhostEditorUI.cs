@@ -2198,6 +2198,9 @@ namespace GhostShell
         [Category("World / Landscape"), DisplayName("Show Cell Boxes (debug)")]
         public bool ShowCells { get => GetWorld().showCells != 0; set { var w = GetWorld(); w.showCells = value ? 1 : 0; SetWorld(w); } }
 
+        [Category("World / Landscape"), DisplayName("Single-Pass Terrain (blend all layers in one draw)")]
+        public bool TerrainSinglePass { get => GetWorld().terrainSinglePass != 0; set { var w = GetWorld(); w.terrainSinglePass = value ? 1 : 0; SetWorld(w); } }
+
         // ---- Game FX (Phase 2) ----
         [Category("Game FX: Camera"), DisplayName("Main View FOV Override (deg, 0 = camera's own)")]
         public float FovOverride { get => GetWorld().fovOverride; set { var w = GetWorld(); w.fovOverride = value; SetWorld(w); } }

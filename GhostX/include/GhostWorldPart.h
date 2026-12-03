@@ -45,6 +45,7 @@ struct GhostWorldCfg
     int   reflQuality = 3;
     int shadowQuality = 3, aoQuality = 3, giQuality = 3, shaftQuality = 3, lensQuality = 3, ssrQuality = 3;
     int shadowCull = 1;
+    int terrainSinglePass = 1;
 };
 
 struct GhostWorldStats
@@ -101,6 +102,7 @@ inline void GhostWorld_Sanitize(GhostWorldCfg& c)
     c.lensQuality = c.lensQuality < 0 ? 0 : (c.lensQuality > 3 ? 3 : c.lensQuality);
     c.ssrQuality = c.ssrQuality < 0 ? 0 : (c.ssrQuality > 3 ? 3 : c.ssrQuality);
     c.shadowCull = c.shadowCull ? 1 : 0;
+    c.terrainSinglePass = c.terrainSinglePass ? 1 : 0;
 }
 
 // Per-machine settings file (until the settings move into the .ghostscene)
@@ -132,6 +134,7 @@ inline void GhostWorld_Save(const GhostWorldCfg& c)
     fprintf(f, "shadowQuality %d\naoQuality %d\ngiQuality %d\nshaftQuality %d\nlensQuality %d\nssrQuality %d\n",
         c.shadowQuality, c.aoQuality, c.giQuality, c.shaftQuality, c.lensQuality, c.ssrQuality);
     fprintf(f, "shadowCull %d\n", c.shadowCull);
+    fprintf(f, "terrainSinglePass %d\n", c.terrainSinglePass);
     fclose(f);
 }
 
@@ -193,6 +196,7 @@ inline void GhostWorld_Load(GhostWorldCfg& c)
             else if (!strcmp(key, "lensQuality")) c.lensQuality = (int)v;
             else if (!strcmp(key, "ssrQuality")) c.ssrQuality = (int)v;
             else if (!strcmp(key, "shadowCull")) c.shadowCull = (int)v;
+            else if (!strcmp(key, "terrainSinglePass")) c.terrainSinglePass = (int)v;
         }
         fclose(f);
     }
