@@ -57,13 +57,13 @@ struct PSInput
     float3 localNormal : TEXCOORD4;
 };
 
-PSInput VSMain(VSInput input)
+PSInput ObjectVS(VSInput input, float4x4 M)
 {
     PSInput output;
 
-    float4 worldPos = mul(model, float4(input.pos, 1.0f));
+    float4 worldPos = mul(M, float4(input.pos, 1.0f));
 
-    // ---- World Position Offset: map displacement along the normal, plus wind sway weighted by the map ----
+    // ---- World Position Offset ----
     if (pbrB.w > 0.5f && (maps[9].x > 0.5f || wpoP.x != 0.0f))
     {
         float mask = 1.0f, disp = 0.0f;
@@ -75,7 +75,7 @@ PSInput VSMain(VSInput input)
             mask = v;
             disp = (v - wpoP.z) * maps[9].y;
         }
-        float3 nW = normalize(mul(model, float4(input.normal, 0.0f)).xyz);
+        float3 nW = normalize(mul(M, float4(input.normal, 0.0f)).xyz);
         worldPos.xyz += nW * disp;
         float ph = wpoP.w * wpoP.y;
         worldPos.x += sin(ph + worldPos.y * 2.0f + worldPos.z * 1.3f) * wpoP.x * mask;
@@ -85,10 +85,10 @@ PSInput VSMain(VSInput input)
     float4 viewPos = mul(view, worldPos);
     output.pos = mul(proj, viewPos);
     output.worldPos = worldPos.xyz;
-    output.worldNormal = mul(model, float4(input.normal, 0.0f)).xyz;
-    float3 sc = float3(length(float3(model[0][0], model[1][0], model[2][0])),
-        length(float3(model[0][1], model[1][1], model[2][1])),
-        length(float3(model[0][2], model[1][2], model[2][2])));
+    output.worldNormal = mul(M, float4(input.normal, 0.0f)).xyz;
+    float3 sc = float3(length(float3(M[0][0], M[1][0], M[2][0])),
+        length(float3(M[0][1], M[1][1], M[2][1])),
+        length(float3(M[0][2], M[1][2], M[2][2])));
     output.localPos = input.pos * sc;
     output.localNormal = input.normal;
     output.color = (useVertexColor > 0.5f) ? input.color : float4(baseColor.rgb, 1.0f);
@@ -97,6 +97,26 @@ PSInput VSMain(VSInput input)
             padObj.x > 1.5f ? 0.6f : 0.35f);
     output.uv = input.uv;
     return output;
+}
+
+PSInput VSMain(VSInput input) { return ObjectVS(input, model); }
+
+struct InstVSInput
+{
+    float3 pos : POSITION;
+    float4 color : COLOR;
+    float3 normal : NORMAL;
+    float2 uv : TEXCOORD;
+    float4 m0 : INSTM0;
+    float4 m1 : INSTM1;
+    float4 m2 : INSTM2;
+};
+
+PSInput InstancedVS(InstVSInput i)
+{
+    VSInput v;
+    v.pos = i.pos; v.color = i.color; v.normal = i.normal; v.uv = i.uv;
+    return ObjectVS(v, float4x4(i.m0, i.m1, i.m2, float4(0.0f, 0.0f, 0.0f, 1.0f)));
 }
 
 // ---------------- Icons ----------------
@@ -130,13 +150,14 @@ IconPSInput IconVS(uint vid : SV_VertexID)
 
     float3 vc = mul(view, float4(center, 1.0f)).xyz;
     float4 clipC = mul(proj, float4(vc, 1.0f));
+    const bool ortho = proj[3][3] > 0.5f;
 
     IconPSInput o;
     o.uv = kCorners[vid];
     o.color = baseColor;
     o.info = float2(iconType, state);
 
-    if (vc.z < 0.1f)                 // behind the camera: push outside the clip volume
+    if (!ortho && vc.z < 0.1f)
     {
         o.pos = float4(0, 0, 2, 1);
         return o;
@@ -147,8 +168,10 @@ IconPSInput IconVS(uint vid : SV_VertexID)
     if (iconType > 2.5f && iconType < 3.5f)   
     {
         float3 vd = mul(view, float4(dir, 0.0f)).xyz;
-        float2 d = float2(proj[0][0] * (vd.x * vc.z - vc.x * vd.z) * viewSize.x,
-            proj[1][1] * (vd.y * vc.z - vc.y * vd.z) * viewSize.y);
+        float2 d = ortho
+            ? float2(proj[0][0] * vd.x * viewSize.x, proj[1][1] * vd.y * viewSize.y)
+            : float2(proj[0][0] * (vd.x * vc.z - vc.x * vd.z) * viewSize.x,
+                proj[1][1] * (vd.y * vc.z - vc.y * vd.z) * viewSize.y);
         d = (length(d) > 1e-6f) ? normalize(d) : float2(0, 1);
         float2 perp = float2(-d.y, d.x);
         float  len = halfPx * 4.0f;
@@ -239,6 +262,17 @@ ShadowPSInput ShadowVS(VSInput input)
     ShadowPSInput o;
     o.pos = mul(lightVP, wp);
     o.uv = input.uv;
+    o.worldPos = wp.xyz;
+    return o;
+}
+
+ShadowPSInput InstancedShadowVS(InstVSInput i)
+{
+    float4x4 M = float4x4(i.m0, i.m1, i.m2, float4(0.0f, 0.0f, 0.0f, 1.0f));
+    float4 wp = mul(M, float4(i.pos, 1.0f));
+    ShadowPSInput o;
+    o.pos = mul(lightVP, wp);
+    o.uv = i.uv;
     o.worldPos = wp.xyz;
     return o;
 }
@@ -362,5 +396,65 @@ ShadowPSInput FoliageShadowVS(FoliVSInput i)
     o.pos = mul(lightVP, float4(f.wp, 1.0f));
     o.uv = f.uv;
     o.worldPos = f.wp;
+    return o;
+}
+
+// ---------------- GPU skinning ----------------
+// Bone matrices: 3 float4 rows per bone (axis conversion + import scale already folded in by the engine).
+StructuredBuffer<float4> gBonesMain   : register(t1024, space1);   // main root signature: last descriptor of the gTex table
+StructuredBuffer<float4> gBonesShadow : register(t0, space2);      // shadow root signature: root SRV
+
+struct SkinVSInput
+{
+    float4 color : COLOR;                 // stream 0 (static mesh): only colour + uv are read
+    float2 uv : TEXCOORD;
+    float3 sPos : SKINPOS;                // stream 1 (skin stream): source-space position / normal, joints, weights
+    float3 sNrm : SKINNRM;
+    uint4  sJ : SKINJ;
+    float4 sW : SKINW;
+    float4 m0 : INSTM0;                   // stream 2 (per instance): model rows + bone base
+    float4 m1 : INSTM1;
+    float4 m2 : INSTM2;
+    uint   boneBase : INSTBONE;
+};
+
+void SkinBlend(StructuredBuffer<float4> bones, uint baseIdx, uint4 j, float4 w, float3 p, float3 n,
+    out float3 po, out float3 no)
+{
+    float4 r0 = 0, r1 = 0, r2 = 0;
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        const float wk = w[k];
+        if (wk <= 0.0f) continue;
+        const uint idx = (baseIdx + j[k]) * 3u;
+        r0 += wk * bones[idx];
+        r1 += wk * bones[idx + 1u];
+        r2 += wk * bones[idx + 2u];
+    }
+    po = float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+    const float3 nn = float3(dot(r0.xyz, n), dot(r1.xyz, n), dot(r2.xyz, n));
+    const float l = length(nn);
+    no = l > 1e-8f ? nn / l : float3(0.0f, 1.0f, 0.0f);
+}
+
+PSInput SkinnedVS(SkinVSInput i)
+{
+    VSInput v;
+    SkinBlend(gBonesMain, i.boneBase, i.sJ, i.sW, i.sPos, i.sNrm, v.pos, v.normal);
+    v.color = i.color;
+    v.uv = i.uv;
+    return ObjectVS(v, float4x4(i.m0, i.m1, i.m2, float4(0.0f, 0.0f, 0.0f, 1.0f)));   // WPO, localPos, colours: same as every other object
+}
+
+ShadowPSInput SkinnedShadowVS(SkinVSInput i)
+{
+    float3 po, no;
+    SkinBlend(gBonesShadow, i.boneBase, i.sJ, i.sW, i.sPos, i.sNrm, po, no);
+    const float4x4 M = float4x4(i.m0, i.m1, i.m2, float4(0.0f, 0.0f, 0.0f, 1.0f));
+    const float4 wp = mul(M, float4(po, 1.0f));
+    ShadowPSInput o;
+    o.pos = mul(lightVP, wp);
+    o.uv = i.uv;
+    o.worldPos = wp.xyz;
     return o;
 }

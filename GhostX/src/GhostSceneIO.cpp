@@ -589,6 +589,10 @@ bool GhostScene_Save(const GhostScene& s, const std::string& root, const std::st
             jc["maxPitch"] = c.maxPitchDeg;
             jc["smoothing"] = c.smoothing;
             jc["moveSpeed"] = c.moveSpeed;
+            jc["ortho"] = c.ortho;
+            jc["orthoSize"] = c.orthoSize;
+            jc["orthoView"] = c.orthoView;
+
             cams.push_back(jc);
         }
         j["cameras"] = cams;
@@ -1235,6 +1239,10 @@ bool GhostScene_Load(GhostScene& s, const std::string& root, const std::string& 
                 c.smoothing = jc.value("smoothing", 10.0f);
                 c.moveSpeed = jc.value("moveSpeed", 3.5f);
                 c.moveSpeed = c.moveSpeed < 0.1f ? 0.1f : (c.moveSpeed > 200.0f ? 200.0f : c.moveSpeed);
+                c.ortho = Clampi(jc.value("ortho", 0), 0, 1);
+                c.orthoSize = jc.value("orthoSize", 5.0f);
+                c.orthoSize = c.orthoSize != c.orthoSize ? 5.0f : (c.orthoSize < 0.05f ? 0.05f : (c.orthoSize > 10000.0f ? 10000.0f : c.orthoSize));
+                c.orthoView = Clampi(jc.value("orthoView", 0), 0, 6);
                 s.cameras.push_back(c);
             }
 
@@ -1530,9 +1538,11 @@ unsigned int GhostScene_Hash(const GhostScene& s)
         F(c.distance); F(c.heightOffset); F(c.minDist); F(c.maxDist);
         F(c.minPitchDeg); F(c.maxPitchDeg); F(c.smoothing);
         F(c.moveSpeed);
-        if (c.id != s.activeCameraId)               // flying the main camera isn't an edit
+        I(c.ortho);                                  // NEW
+        if (c.id != s.activeCameraId)
         {
-            if (c.mode != 1) V(c.position);         // an orbit camera's position is computed, so it isn't an edit either
+            F(c.orthoSize); I(c.orthoView);          // NEW
+            if (c.mode != 1) V(c.position);
             F(c.yawDeg); F(c.pitchDeg);
         }
     }

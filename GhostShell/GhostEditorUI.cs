@@ -470,7 +470,16 @@ namespace GhostShell
             return list;
         }
     }
-
+    internal class ProjectionConverter : FixedListConverter
+    {
+        public static readonly string[] Names = { "Perspective", "Orthographic" };
+        protected override string[] Items => Names;
+    }
+    internal class OrthoViewConverter : FixedListConverter
+    {
+        public static readonly string[] Names = { "Free", "Front", "Back", "Right", "Left", "Top", "Bottom" };
+        protected override string[] Items => Names;
+    }
     internal class CameraModeConverter : FixedListConverter
     {
         public static readonly string[] Names = { "Free", "Orbit" };
@@ -578,6 +587,25 @@ namespace GhostShell
                 Set(i);
             }
         }
+
+        [Category("Projection"), TypeConverter(typeof(ProjectionConverter))]
+        public string Projection
+        {
+            get => ProjectionConverter.Names[Get().ortho != 0 ? 1 : 0];
+            set { var i = Get(); i.ortho = value == "Orthographic" ? 1 : 0; Set(i); }
+        }
+
+        [Category("Projection"), DisplayName("Ortho Size (half height, units)")]
+        public float OrthoSize { get => Get().orthoSize; set { var i = Get(); i.orthoSize = value; Set(i); } }
+
+        [Category("Projection"), DisplayName("View Direction (Front looks +Z, Right looks -X, Top looks down)")]
+        [TypeConverter(typeof(OrthoViewConverter))]
+        public string ViewDirection
+        {
+            get => OrthoViewConverter.Names[Math.Clamp(Get().orthoView, 0, 6)];
+            set { int v = Array.IndexOf(OrthoViewConverter.Names, value); if (v >= 0) { var i = Get(); i.orthoView = v; Set(i); } }
+        }
+
 
     }
     // Shown instead of CameraProxy while the camera's Mode is Orbit
@@ -3035,10 +3063,11 @@ namespace GhostShell
             _viewport.Select();
         }
 
-    
+
         // Returns true if the key was consumed
         public bool HandleKey(Keys key, bool repeat)
         {
+            if (TryNumpadView(key, repeat)) return true;                      // NEW
             KeyAction? act = GhostKeyBinds.Find(GhostKeyBinds.Chord(key));
             if (act == null || act.Route != KeyRoute.Editor) return false;      // not ours (menu shortcuts and fly keys are handled elsewhere)
 
@@ -3106,6 +3135,37 @@ namespace GhostShell
             }
             return false;
         }
+        private bool TryNumpadView(Keys key, bool repeat)
+        {
+            if (key < Keys.NumPad0 || key > Keys.Divide) return false;
+            if (GhostEngine.GhostEngine_GetPlayState() != 0) return false;
+            if (Form.ActiveForm is { Modal: true }) return false;
+            Control? focus = Control.FromHandle(GhostShell.Win32.GetFocus());
+            if (focus == null || IsTypingIn(focus) || IsInsideDesigner(focus) || _vp.HotViewport() < 0) return false;   // cursor must be over a focused viewport
+
+            bool ctrl = (Control.ModifierKeys & Keys.Control) != 0;
+            int cmd;
+            switch (key)
+            {
+                case Keys.NumPad1: cmd = ctrl ? 2 : 1; break;      // Front / Back
+                case Keys.NumPad3: cmd = ctrl ? 4 : 3; break;      // Right / Left
+                case Keys.NumPad7: cmd = ctrl ? 6 : 5; break;      // Top / Bottom
+                case Keys.NumPad5: cmd = 7; break;                 // perspective <-> ortho
+                case Keys.NumPad4: cmd = 8; break;
+                case Keys.NumPad6: cmd = 9; break;
+                case Keys.NumPad8: cmd = 10; break;
+                case Keys.NumPad2: cmd = 11; break;
+                case Keys.NumPad9: cmd = 12; break;                // opposite view
+                case Keys.Add: cmd = 13; break;
+                case Keys.Subtract: cmd = 14; break;
+                case Keys.Decimal: if (!repeat) DoFocus(); return true;
+                default: return false;
+            }
+            if (repeat && (cmd <= 7 || cmd == 12)) return true;    // only orbit and zoom auto-repeat
+            GhostEngine.GhostEngine_ViewCommand(cmd);
+            return true;
+        }
+
 
         private static void SetTool(int tool)
         {
@@ -3782,6 +3842,7 @@ namespace GhostShell
                 case 3:
                     Add("Free Camera", "cam", 0);
                     Add("Orbit Camera", "cam", 1);
+                    Add("Ortho Camera", "cam", 2);
                     break;
                 case 5:
                     {

@@ -181,6 +181,9 @@ static float     g_yaw = 0.0f;
 static float     g_pitch = 0.0f;
 static bool      g_looking = false;
 static POINT     g_lastMouse = {};
+static bool  g_mainOrtho = false;      // the main view is orthographic (picking, gizmo and overlay need to know)
+static float g_orthoBack = 0.0f;       // picking rays start this far behind the camera plane in ortho
+static float OrthoDepth() { return fmaxf(g_world.farPlane, 500.0f); }   // total depth of the ortho volume, centred on the camera
 
 // ---- Timing ----
 static LARGE_INTEGER g_freq = {};
@@ -283,6 +286,8 @@ struct SkinInst
     int   lastAnim = -2, lastClip = -2;            // what the buffer currently shows
     float lastTime = -1.0f;
     bool  seen = false;
+    int   boneBase = -1, boneCount = 0;            // GPU skinning: this object's range in the bone buffer (matrices)
+
 };
 static std::map<int, SkinInst> g_skinInst;       // key = object id
 static bool g_skinSlotUsed[GHOST_MAX_SKINS] = {};
@@ -294,6 +299,79 @@ static int g_shadowDebug = 0;
 static int QL(int v) { return v < 0 ? 0 : (v > 3 ? 3 : v); }   // quality level 0..3
 static int EffCascades() { const int cap = QL(g_world.shadowQuality) + 1; return g_scene.shadowCascades < cap ? g_scene.shadowCascades : cap; }
 
+// ---- GPU skinning ----
+static bool g_gpuSkin = true;                      // false = the old CPU skinning path (set before the first frame, A/B test)
+static const int kSkinBatchBit = 0x10000;          // mesh id flag: this instance batch uses the skinned PSO
+
+struct BoneRange { unsigned int base, count; };
+static std::vector<BoneRange> g_boneFree;
+static std::map<int, GhostInstanceBuffer> g_skinStream;   // mesh id -> per-vertex skin stream (GhostSkinVert array)
+
+static int BoneAlloc(unsigned int count)
+{
+    static bool init = false;
+    if (!init) { g_boneFree.push_back({ 0, GHOST_MAX_BONE_MATS }); init = true; }
+    for (size_t i = 0; i < g_boneFree.size(); i++)
+        if (g_boneFree[i].count >= count)
+        {
+            const int base = (int)g_boneFree[i].base;
+            g_boneFree[i].base += count;
+            g_boneFree[i].count -= count;
+            if (g_boneFree[i].count == 0) g_boneFree.erase(g_boneFree.begin() + (ptrdiff_t)i);
+            return base;
+        }
+    return -1;                                     // bone buffer full
+}
+
+static void BoneFree(int base, unsigned int count)
+{
+    if (base < 0 || count == 0) return;
+    g_boneFree.push_back({ (unsigned int)base, count });
+    std::sort(g_boneFree.begin(), g_boneFree.end(), [](const BoneRange& a, const BoneRange& b) { return a.base < b.base; });
+    std::vector<BoneRange> m;
+    for (const BoneRange& r : g_boneFree)
+        if (!m.empty() && m.back().base + m.back().count == r.base) m.back().count += r.count; else m.push_back(r);
+    g_boneFree.swap(m);
+}
+
+static const GhostInstanceBuffer* SkinStreamFor(int meshId)           // lookup only (draw code)
+{
+    auto it = g_skinStream.find(meshId);
+    return (it != g_skinStream.end() && it->second.res) ? &it->second : nullptr;
+}
+
+static const GhostInstanceBuffer* SkinStreamOf(int meshId, const GhostSkinData& sk)   // creates it on first use
+{
+    static_assert(sizeof(GhostSkinVert) == 48, "kSkinLayout assumes a 48 byte GhostSkinVert: p[3] n[3] j[4] (ushort) w[4]");
+    if (const GhostInstanceBuffer* have = SkinStreamFor(meshId)) return have;
+    GhostInstanceBuffer b;
+    if (GhostInstanceBuffer_Update(g_rhi, b, sk.verts.data(), (unsigned int)sk.verts.size(), (unsigned int)sizeof(GhostSkinVert)) != GHOST_OK) return nullptr;
+    return &(g_skinStream[meshId] = std::move(b));
+}
+
+static void ReleaseSkinStream(int meshId)
+{
+    auto it = g_skinStream.find(meshId);
+    if (it == g_skinStream.end()) return;
+    GhostInstanceBuffer_Release(it->second);
+    g_skinStream.erase(it);
+}
+
+static void ReleaseAllSkinStreams()
+{
+    for (auto& kv : g_skinStream) GhostInstanceBuffer_Release(kv.second);
+    g_skinStream.clear();
+}
+
+// >= 0: this object is drawn with the GPU skinned PSO (first bone matrix of its range). -1: normal draw.
+static int SkinBoneBase(const GhostObject& o)
+{
+    if (!g_gpuSkin || !GhostSkinning_Ready(g_pipeline)) return -1;
+    auto it = g_skinInst.find(o.id);
+    return (it != g_skinInst.end() && it->second.boneBase >= 0 && it->second.meshId == o.meshId) ? it->second.boneBase : -1;
+}
+
+
 static void FreeSkinInstance(int objectId)
 {
     auto it = g_skinInst.find(objectId);
@@ -303,6 +381,7 @@ static void FreeSkinInstance(int objectId)
         GhostReleaseSkinMesh(g_pipeline, it->second.slot);
         g_skinSlotUsed[it->second.slot] = false;
     }
+    BoneFree(it->second.boneBase, (unsigned int)it->second.boneCount);
     g_skinInst.erase(it);
 }
 
@@ -891,6 +970,30 @@ static GhostVec3 AnglesToDir(float yawDeg, float pitchDeg)
     float yaw = yawDeg * d2r, pitch = pitchDeg * d2r;
     return { cosf(pitch) * sinf(yaw), sinf(pitch), cosf(pitch) * cosf(yaw) };
 }
+// Camera basis that never degenerates (straight up / down is fine)
+static void CameraBasis(float yawDeg, float pitchDeg, GhostVec3& right, GhostVec3& up)
+{
+    const float yaw = yawDeg * (GHOST_PI / 180.0f);
+    right = { cosf(yaw), 0.0f, -sinf(yaw) };
+    up = AnglesToDir(yawDeg, pitchDeg).Cross(right);
+}
+
+// 1 Front (looks +Z), 2 Back, 3 Right (looks -X), 4 Left, 5 Top (looks down), 6 Bottom
+static void OrthoViewAngles(int view, float& yaw, float& pitch)
+{
+    static const float kYaw[7] = { 0, 0, 180, -90, 90, 0, 0 };
+    static const float kPitch[7] = { 0, 0, 0, 0, 0, -90, 90 };
+    if (view < 1 || view > 6) return;
+    yaw = kYaw[view]; pitch = kPitch[view];
+}
+
+static float AngleDiffDeg(float a, float b)
+{
+    float d = fmodf(a - b, 360.0f);
+    if (d > 180.0f) d -= 360.0f;
+    if (d < -180.0f) d += 360.0f;
+    return d;
+}
 static GhostVec3 LightForward(const GhostLight& l)
 {
     const float d2r = GHOST_PI / 180.0f;
@@ -924,17 +1027,28 @@ static bool ScreenRay(int sx, int sy, GhostVec3& origin, GhostVec3& dir)
     if (!g_haveCam || g_mainRW == 0 || g_mainRH == 0) return false;
     float xn = 2.0f * (float)sx / (float)g_mainRW - 1.0f;
     float yn = 1.0f - 2.0f * (float)sy / (float)g_mainRH;
+    if (g_mainOrtho)                                     // NEW: parallel rays, started behind the camera plane
+    {
+        dir = g_camF;
+        origin = g_mainEye + g_camR * (xn / g_proj.m[0][0]) + g_camU * (yn / g_proj.m[1][1]) - g_camF * g_orthoBack;
+        return true;
+    }
     dir = (g_camR * (xn / g_proj.m[0][0]) + g_camU * (yn / g_proj.m[1][1]) + g_camF).Normalize();
-    origin = g_mainEye;                                  // was g_eye
+    origin = g_mainEye;
     return true;
 }
 
 static bool WorldToScreen(const GhostVec3& p, float& sx, float& sy)
 {
     GhostVec3 v = XformPoint(g_view, p, 1.0f);
-    if (v.z < 0.1f) return false;
-    float nx = g_proj.m[0][0] * v.x / v.z;
-    float ny = g_proj.m[1][1] * v.y / v.z;
+    float nx, ny;
+    if (g_mainOrtho) { nx = g_proj.m[0][0] * v.x; ny = g_proj.m[1][1] * v.y; }      // NEW
+    else
+    {
+        if (v.z < 0.1f) return false;
+        nx = g_proj.m[0][0] * v.x / v.z;
+        ny = g_proj.m[1][1] * v.y / v.z;
+    }
     sx = (nx * 0.5f + 0.5f) * (float)g_mainRW;
     sy = (1.0f - (ny * 0.5f + 0.5f)) * (float)g_mainRH;
     return true;
@@ -1181,9 +1295,9 @@ static GhostVec3 SpawnPoint(int sx, int sy)
     if (d.y < -1e-4f)
     {
         float t = -o.y / d.y;
-        if (t > 0.0f && t < 40.0f) return o + d * t;
+        if (t > 0.0f && t < 40.0f + g_orthoBack) return o + d * t;     // was: t < 40.0f
     }
-    return o + d * 5.0f;
+    return o + d * (5.0f + g_orthoBack);                                // was: o + d * 5.0f
 }
 
 static void DrawIcon(unsigned int& slot, int iconType, const GhostVec3& pos, const GhostVec3& dir,
@@ -1710,7 +1824,7 @@ static bool ObjectPassesCull(const GhostObject& o, const GhostFrustum& fr, const
     const float d = (o.position - eye).Length();
     if (d - r <= g_cull.safeRadius) return true;                                        // safe radius around the camera
 
-    if (allowSizeCull && g_cull.minScreenPct > 0.0f)                                    // too small on screen: skip
+    if (allowSizeCull && g_cull.minScreenPct > 0.0f && proj.m[3][3] < 0.5f)     // was: no ortho check
     {
         const GhostVec3 mn = GhostObject_Min(o), mx = GhostObject_Max(o);
         const float ex = fmaxf(fabsf(mn.x), fabsf(mx.x)) * fabsf(o.scale.x);
@@ -1729,6 +1843,70 @@ static bool ShadowSphereVisible(const GhostFrustum& f, const GhostVec3& c, float
     return true;
 }
 
+// ============================================================
+//  Instancing: draws that share everything except the model matrix
+// ============================================================
+static bool g_instancing = true;        // false = old one-draw-per-object path, for A/B tests
+
+struct InstBatch
+{
+    GhostObjectCB key;                  // constants shared by every member (model = identity)
+    GhostMat4     model;                // first member's matrix: a batch of one uses the normal draw
+    int           meshId = 0;
+    unsigned int  tex = 0, first = 0, count = 0, slot = 0;
+    std::vector<GhostInstanceXform> inst;
+    std::vector<GhostSkinInstance> sinst;
+};
+
+struct InstBatcher
+{
+    std::vector<InstBatch> list;
+    size_t used = 0;
+    std::unordered_multimap<unsigned long long, size_t> lookup;
+
+    void Clear() { used = 0; lookup.clear(); }
+
+    size_t Find(const GhostObjectCB& key, int meshId, unsigned int tex, unsigned int first, unsigned int count, bool& isNew)
+    {
+        unsigned long long h = 14695981039346656037ull;
+        auto mix = [&](unsigned long long v) { h = (h ^ v) * 1099511628211ull; };
+        mix((unsigned long long)meshId); mix(tex); mix(first); mix(count);
+        const unsigned char* bytes = reinterpret_cast<const unsigned char*>(&key);
+        for (size_t i = 0; i + 8 <= sizeof key; i += 8) { unsigned long long w; memcpy(&w, bytes + i, 8); mix(w); }
+
+        auto range = lookup.equal_range(h);
+        for (auto it = range.first; it != range.second; ++it)
+        {
+            const InstBatch& b = list[it->second];
+            if (b.meshId == meshId && b.tex == tex && b.first == first && b.count == count &&
+                memcmp(&b.key, &key, sizeof key) == 0) {
+                isNew = false; return it->second;
+            }
+        }
+        if (used == list.size()) list.emplace_back();
+        InstBatch& b = list[used];
+        b.key = key; b.meshId = meshId; b.tex = tex; b.first = first; b.count = count; b.slot = 0;
+        b.inst.clear(); b.sinst.clear();
+        lookup.emplace(h, used);
+        isNew = true;
+        return used++;
+    }
+};
+
+static GhostSkinInstance ToSkinXform(const GhostMat4& m, int boneBase)
+{
+    GhostSkinInstance x = {};
+    memcpy(x.row, m.m, sizeof x.row);
+    x.boneBase = (unsigned int)boneBase;
+    return x;
+}
+
+static GhostInstanceXform ToXform(const GhostMat4& m)
+{
+    GhostInstanceXform x;
+    memcpy(x.row, m.m, sizeof x.row);
+    return x;
+}
 
 static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const GhostVec3& forward, unsigned int rw, unsigned int rh,
     float tanHalfY = 0.0f, float aspect = 1.0f)       // tanHalfY 0 = no camera frustum known (probe capture): no cascades
@@ -1750,6 +1928,39 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
     struct Caster { const GhostObject* o; unsigned int slot, tex, first, count; float radius; };
     static std::vector<Caster> casters;
     casters.clear();
+
+    static InstBatcher groups;
+    struct CasterInst { int group = -1; GhostInstanceXform x = {}; bool skinned = false; GhostSkinInstance sx = {}; };
+    static std::vector<CasterInst> casterInst;                  // parallel to casters
+    groups.Clear();
+    casterInst.clear();
+    const bool instOn = g_instancing && !g_objProf.want && GhostInstancing_ShadowReady(g_pipeline);
+    const bool skinOn = GhostSkinning_ShadowReady(g_pipeline);
+    const bool skinGroup = g_instancing && !g_objProf.want;
+
+    auto tagCaster = [&](const GhostObject& o, const GhostObjectCB& src, unsigned int tex, unsigned int first, unsigned int count)
+        {
+            CasterInst ci;
+            ci.x = ToXform(src.model);
+            GhostObjectCB key = src;
+            key.model = GhostMat4::Identity();
+            const int bone = skinOn ? SkinBoneBase(o) : -1;
+            if (bone >= 0 && SkinStreamFor(o.meshId))
+            {
+                ci.skinned = true;
+                ci.sx = ToSkinXform(src.model, bone);
+                if (skinGroup) { bool isNew = false; ci.group = (int)groups.Find(key, o.meshId | kSkinBatchBit, tex, first, count, isNew); }
+            }
+            else
+            {
+                const int mesh = DrawMeshOf(o);
+                if (instOn && mesh >= 0 && mesh < (int)GHOST_MAX_MESHES)
+                {
+                    bool isNew = false; ci.group = (int)groups.Find(key, mesh, tex, first, count, isNew);
+                }
+            }
+            casterInst.push_back(ci);
+        };
 
     GhostVec3 bmin = { 1e30f, 1e30f, 1e30f }, bmax = { -1e30f, -1e30f, -1e30f };
     unsigned int slot = 0;
@@ -1801,6 +2012,7 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
                     }
                     GhostUpdateShadowCB(g_pipeline, slot, &cc);
                     casters.push_back({ &o, slot, tex, a.first, runCount, cr });
+                    tagCaster(o, cc, tex, a.first, runCount);
                     slot++;
                 }
                 f = g;
@@ -1824,6 +2036,7 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
         }
         GhostUpdateShadowCB(g_pipeline, slot, &c);
         casters.push_back({ &o, slot, texIdx, 0, 0, cr });
+        tagCaster(o, c, texIdx, 0, 0);
         slot++;
     }
     static std::vector<FoliShadowCaster> foliCasters;
@@ -2004,23 +2217,61 @@ static void RenderShadowPass(GhostSceneCB& cb, const GhostVec3& eye, const Ghost
         GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_SHADOW_SETUP);
         GhostShadowSlice(g_rhi, g_pipeline, j.slice, j.vp, j.posFar, j.mode);
         const GhostVec3 lpos(j.posFar[0], j.posFar[1], j.posFar[2]);
-        for (const Caster& c : casters)
+
+        for (size_t gi = 0; gi < groups.used; gi++) { groups.list[gi].inst.clear(); groups.list[gi].sinst.clear(); }
+        for (size_t k = 0; k < casters.size(); k++)
         {
+            const Caster& c = casters[k];
             if (!ShadowEligible(*c.o, *j.light)) continue;
             if (g_world.shadowCull)
             {
                 if (!ShadowSphereVisible(j.fr, c.o->position, c.radius)) { g_shadowCulled++; continue; }
-                if (j.mode > 0.5f && (c.o->position - lpos).Length() - c.radius > j.posFar[3]) { g_shadowCulled++; continue; }   // beyond the light's range
+                if (j.mode > 0.5f && (c.o->position - lpos).Length() - c.radius > j.posFar[3]) { g_shadowCulled++; continue; }
             }
             if (j.cull)
             {
                 const GhostVec3 dlt = c.o->position - j.c;
                 if (fabsf(dlt.Dot(j.lr)) > j.R + c.radius || fabsf(dlt.Dot(j.lu)) > j.R + c.radius) continue;
             }
+            if (casterInst[k].group >= 0)
+            {
+                InstBatch& b = groups.list[(size_t)casterInst[k].group];
+                b.slot = c.slot;
+                if (casterInst[k].skinned) b.sinst.push_back(casterInst[k].sx); else b.inst.push_back(casterInst[k].x);
+                continue;
+            }
+            if (casterInst[k].skinned)                                  // skinned, not batched (object profiler on)
+            {
+                if (const GhostInstanceBuffer* ss = SkinStreamFor(c.o->meshId))
+                    GhostShadowDrawSkinnedBatch(g_rhi, g_pipeline, c.o->meshId, *ss, c.slot, c.tex, &casterInst[k].sx, 1, c.first, c.count);
+                g_wstats.shadowDraws++;
+                continue;
+            }
             GhostObjProf_Mark(g_rhi, g_objProf, c.o->id, PK_SHADOW_OBJ);
             GhostShadowDraw(g_rhi, g_pipeline, DrawMeshOf(*c.o), c.slot, c.tex, c.first, c.count);
             g_wstats.shadowDraws++;
         }
+        for (size_t gi = 0; gi < groups.used; gi++)
+        {
+            const InstBatch& b = groups.list[gi];
+            if (b.meshId & kSkinBatchBit)
+            {
+                if (b.sinst.empty()) continue;
+                if (const GhostInstanceBuffer* ss = SkinStreamFor(b.meshId & ~kSkinBatchBit))
+                    GhostShadowDrawSkinnedBatch(g_rhi, g_pipeline, b.meshId & ~kSkinBatchBit, *ss, b.slot, b.tex,
+                        b.sinst.data(), (unsigned int)b.sinst.size(), b.first, b.count);
+                g_wstats.shadowDraws++;
+                continue;
+            }
+            if (b.inst.empty()) continue;
+           
+            if (b.inst.size() == 1)
+                GhostShadowDraw(g_rhi, g_pipeline, b.meshId, b.slot, b.tex, b.first, b.count);
+            else
+                GhostShadowDrawBatch(g_rhi, g_pipeline, b.meshId, b.slot, b.tex, b.inst.data(), (unsigned int)b.inst.size(), b.first, b.count);
+            g_wstats.shadowDraws++;
+        }
+
         for (const FoliShadowCaster& fc : foliCasters)
             if (FoliShadowEligible(*fc.layer, *j.light))
             {
@@ -2215,9 +2466,10 @@ static bool GizmoFrameOf(int selId, GizmoFrame& f)
         GhostParticles_Axes(GhostParticles_Find(selId)->p, pa);
         for (int k = 0; k < 3; k++) f.ax[k] = pa[k].Normalize();
     }
-    const GhostVec3 v = XformPoint(g_view, f.pos, 1.0f);       // view-space depth
+    const GhostVec3 v = XformPoint(g_view, f.pos, 1.0f);
+    if (g_mainOrtho) { f.L = 90.0f / (g_proj.m[1][1] * (float)g_mainRH * 0.5f); return true; }   // NEW
     if (v.z < 0.1f) return false;
-    f.L = 90.0f * v.z / (g_proj.m[1][1] * (float)g_mainRH * 0.5f);   // 90 pixels
+    f.L = 90.0f * v.z / (g_proj.m[1][1] * (float)g_mainRH * 0.5f);
     return true;
 }
 
@@ -2778,7 +3030,24 @@ static void OverlaySpotCone(const GhostLight& l)
     ring(l.outerDeg, outerCol, true);
     ring(l.innerDeg, innerCol, false);
 }
-
+static void OverlayOrthoCamera(const GhostCamera& c)
+{
+    GhostVec3 r, u;
+    CameraBasis(c.yawDeg, c.pitchDeg, r, u);
+    const GhostVec3 f = AnglesToDir(c.yawDeg, c.pitchDeg);
+    const float aspect = g_mainRH > 0 ? (float)g_mainRW / (float)g_mainRH : 1.7778f;
+    const float hh = c.orthoSize, hw = hh * aspect, depth = 10.0f;
+    const float col[4] = { 0.50f, 0.83f, 1.0f, 0.95f };
+    GhostVec3 p[8];
+    for (int i = 0; i < 4; i++)
+    {
+        const float sx = (i & 1) ? hw : -hw, sy = (i & 2) ? hh : -hh;
+        p[i] = c.position + r * sx + u * sy;
+        p[i + 4] = p[i] + f * depth;
+    }
+    static const int E[12][2] = { { 0,1 },{ 2,3 },{ 0,2 },{ 1,3 },{ 4,5 },{ 6,7 },{ 4,6 },{ 5,7 },{ 0,4 },{ 1,5 },{ 2,6 },{ 3,7 } };
+    for (int e = 0; e < 12; e++) g_ov.Line(p[E[e][0]], p[E[e][1]], col, 1.6f, false);
+}
 // ---- Utility volumes: box / sphere wireframes ----
 static const float kVolColor[GHOST_VOL_COUNT][3] = { { 0.35f, 0.85f, 1.00f },{ 0.75f, 0.60f, 1.00f },{ 1.00f, 0.55f, 0.75f },{ 1.00f, 0.85f, 0.35f } };
 static const char* kVolLabel[GHOST_VOL_COUNT] = { "Reflection Capture", "Fog Volume", "Post Process Volume", "Overlay Filter FX" };
@@ -2891,7 +3160,7 @@ static void OverlayMarquee(const GhostVec3& eye)
     for (int id : hits) if (const GhostObject* o = FindObject(id)) OverlayBounds(*o, eye);
 
     const int   xs[4] = { g_mqX0, g_mqX1, g_mqX1, g_mqX0 }, ys[4] = { g_mqY0, g_mqY0, g_mqY1, g_mqY1 };
-    const float dist = fmaxf(g_world.nearPlane * 3.0f, 1.0f);      // in front of the near plane, so it never clips
+    const float dist = fmaxf(g_world.nearPlane * 3.0f, 1.0f) + g_orthoBack;    // was: no + g_orthoBack
     GhostVec3 P[4];
     for (int k = 0; k < 4; k++)
     {
@@ -3269,7 +3538,7 @@ static void SWrap(std::vector<StatLine>& v, int k, const std::string& text, floa
 static void OvScreenLine(float x0, float y0, float x1, float y1, const float* c, float w)   // a line in render pixels
 {
     GhostVec3 ro, rd;
-    const float dist = fmaxf(g_world.nearPlane * 3.0f, 1.0f);
+    const float dist = fmaxf(g_world.nearPlane * 3.0f, 1.0f) + g_orthoBack;    // was: no + g_orthoBack
     if (!ScreenRay((int)x0, (int)y0, ro, rd)) return;
     const GhostVec3 a = ro + rd * dist;
     if (!ScreenRay((int)x1, (int)y1, ro, rd)) return;
@@ -3333,7 +3602,7 @@ static void OverlayStats(unsigned int rw, unsigned int rh, bool editing, float r
     {
         GhostFrameStatsInfo f; FillFrameStats(f);
         SAdd(L, 1, "SCENE");
-        SAdd(L, 0, " draws %d  (%dk tris)", f.drawCalls, f.triangles / 1000);
+        SAdd(L, 0, " draws %d + %d instanced  (%dk tris)", f.drawCalls, f.instDraws, (f.triangles + f.instTris) / 1000);
         SAdd(L, 0, "   objects %d (%dk)  land %d (%dk)  particles %d (%dk)", f.catDraws[GDC_OBJECT], f.catTris[GDC_OBJECT] / 1000, f.catDraws[GDC_LAND], f.catTris[GDC_LAND] / 1000, f.catDraws[GDC_PARTICLE], f.catTris[GDC_PARTICLE] / 1000);
         SAdd(L, 0, "   translucent %d (%dk)  foliage %d (%dk)", f.catDraws[GDC_TRANSLUCENT], f.catTris[GDC_TRANSLUCENT] / 1000, f.catDraws[GDC_FOLIAGE], f.catTris[GDC_FOLIAGE] / 1000);
         SAdd(L, 0, " shadow draws %d (%dk tris)  culled %d  maps %d", f.shadowDraws, f.shadowTris / 1000, f.shadowCulled, f.shadowSlices);
@@ -3466,6 +3735,9 @@ static void DrawViewportOverlay(const GhostMat4& view, const GhostMat4& proj, co
                 if (const GhostLight* sl = FindLight(sel))
                     if (sl->type == GhostLightType::Spot) OverlaySpotCone(*sl);
             if (s.showSelection)
+                if (const GhostCamera* sc = FindCamera(sel))
+                    if (sc->ortho) OverlayOrthoCamera(*sc);
+            if (s.showSelection)
             {
                 if (o) OverlayBounds(*o, eye);
                 if (o && o->collider) OverlayCollider(*o);
@@ -3570,7 +3842,7 @@ static void FillMaterialCB(GhostObjectCB& cb, const GhostMaterial& m)
     cb.opacityP[0] = m.opacity;
 }
 
-struct TransDraw { int meshId; unsigned int slot, tex, first, count; float dist2; };
+struct TransDraw { int meshId; unsigned int slot, tex, first, count; float dist2; bool skinned; GhostSkinInstance sk; };
 static std::vector<TransDraw> g_translucent;
 
 // Reflection Capture draws the scene from the probe: distance fade and occlusion must not apply there
@@ -3748,6 +4020,7 @@ static float ObjectCullRadius(const GhostObject& o)
 // The culling frustum is a little wider than the camera's, so nothing pops out at the screen edges
 static GhostMat4 CullProj(const GhostMat4& proj)
 {
+    if (proj.m[3][3] > 0.5f) return proj;      // NEW: orthographic
     if (g_world.cullMarginDeg <= 0.01f || proj.m[1][1] <= 1e-4f) return proj;
     const float th = 1.0f / proj.m[1][1];                                   // tan(half vertical FOV)
     const float wide = tanf(fminf(atanf(th) + g_world.cullMarginDeg * (GHOST_PI / 180.0f), 1.5f));
@@ -3900,13 +4173,15 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
 {
     const float d2r = GHOST_PI / 180.0f;
     GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_SKY);
+    const bool orthoDraw = proj.m[3][3] > 0.5f;                                   // NEW
+    const GhostMat4 skyProj = orthoDraw ? GhostMat4::PerspectiveFovLH(60.0f * d2r, proj.m[1][1] / proj.m[0][0], 0.1f, 1000.0f) : proj;   // NEW
 
     GhostSkyView skyView = {};
     skyView.right[0] = view.m[0][0]; skyView.right[1] = view.m[0][1]; skyView.right[2] = view.m[0][2];
     skyView.up[0] = view.m[1][0]; skyView.up[1] = view.m[1][1]; skyView.up[2] = view.m[1][2];
     skyView.fwd[0] = view.m[2][0]; skyView.fwd[1] = view.m[2][1]; skyView.fwd[2] = view.m[2][2];
-    skyView.tanX = proj.m[0][0] > 1e-4f ? 1.0f / proj.m[0][0] : 100.0f;   // m[0][2] jitter is ignored, the margin covers it
-    skyView.tanY = proj.m[1][1] > 1e-4f ? 1.0f / proj.m[1][1] : 100.0f;
+    skyView.tanX = skyProj.m[0][0] > 1e-4f ? 1.0f / skyProj.m[0][0] : 100.0f;     // was proj
+    skyView.tanY = skyProj.m[1][1] > 1e-4f ? 1.0f / skyProj.m[1][1] : 100.0f;     // was proj
     skyView.valid = 1;
 
     for (const GhostModEntity& m : g_scene.mods)
@@ -3919,7 +4194,7 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
         {
             GhostObjectCB cb = {};
             cb.view = view;
-            cb.proj = proj;
+            cb.proj = skyProj;                                                    // was proj
             memcpy(cb.sky, draws[i].sky, sizeof cb.sky);
             GhostUpdateObjectCB(g_pipeline, slot, &cb);
             GhostDrawSky(g_rhi, g_pipeline, slot, (unsigned int)draws[i].textureId);
@@ -3932,7 +4207,7 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
     GhostFrustum fr;
     GhostFrustum_FromVP(fr, CullProj(proj) * view);                  // was: proj * view
     const bool cullOn = g_world.cull != 0 && !preview;
-    const bool fxOn = !preview && !g_inProbeCapture && (g_playState != GhostPlayState::Editing || g_world.fxInEditor != 0);
+    const bool fxOn = !preview && !g_inProbeCapture && !orthoDraw && (g_playState != GhostPlayState::Editing || g_world.fxInEditor != 0);   // added !orthoDraw
     bool occOn = fxOn && g_world.occlusion != 0;
     if (occOn)
     {
@@ -3940,7 +4215,12 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
         float ey;
         occOn = !g_occCells.empty() && !(TerrainYAt(eye.x, eye.z, ey) && eye.y < ey + 1.0f);   // a camera under the terrain never occludes
     }
+
     g_translucent.clear();
+    static InstBatcher batches;
+    batches.Clear();
+    const bool instOn = g_instancing && !g_objProf.want && GhostInstancing_Ready(g_pipeline);
+    const bool skinBatch = g_instancing && !g_objProf.want;      // skinned objects batch independently of the static instancing PSO
 
     for (const GhostObject& o : g_scene.objects)
     {
@@ -4096,19 +4376,80 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
             FillMaterialCB(cb, m);
             cb.opacityP[1] = (float)ShadowLightSelector(o);          // Tile Map: which light's shadows apply (0 = all)
             cb.opacityP[2] = fadeEnd; cb.opacityP[3] = g_world.objFadeLen;
-            GhostUpdateObjectCB(g_pipeline, slot, &cb);
-            if (m.alphaMode == 2)                                  // translucent: drawn after all opaque work, back to front
+
+            const int drawMesh = DrawMeshOf(o);
+            const int boneBase = SkinBoneBase(o);
+            const GhostInstanceBuffer* skinStream = boneBase >= 0 ? SkinStreamFor(o.meshId) : nullptr;
+            if (skinStream)                                                    // GPU skinned: always the skinned PSO
             {
-                const GhostVec3 dv = o.position - eye;
-                g_translucent.push_back({ DrawMeshOf(o), slot, (unsigned int)m.textureId, a.first, runCount, dv.Dot(dv) });
+                const GhostSkinInstance sx = ToSkinXform(cb.model, boneBase);
+                if (skinBatch && m.alphaMode != 2)
+                {
+                    const GhostMat4 world = cb.model;
+                    cb.model = GhostMat4::Identity();
+                    bool isNew = false;
+                    const size_t bi = batches.Find(cb, o.meshId | kSkinBatchBit, (unsigned int)m.textureId, a.first, runCount, isNew);
+                    InstBatch& b = batches.list[bi];
+                    if (isNew) { b.slot = slot++; b.model = world; }
+                    b.sinst.push_back(sx);
+                }
+                else
+                {
+                    GhostUpdateObjectCB(g_pipeline, slot, &cb);
+                    if (m.alphaMode == 2)
+                    {
+                        const GhostVec3 dv = o.position - eye;
+                        g_translucent.push_back({ o.meshId, slot, (unsigned int)m.textureId, a.first, runCount, dv.Dot(dv), true, sx });
+                    }
+                    else GhostDrawSkinnedBatch(g_rhi, g_pipeline, o.meshId, *skinStream, slot, (unsigned int)m.textureId, &sx, 1, a.first, runCount, false);
+                    slot++;
+                }
+            }
+            else if (instOn && m.alphaMode != 2 && drawMesh >= 0 && drawMesh < (int)GHOST_MAX_MESHES)
+            {
+                const GhostMat4 world = cb.model;
+                cb.model = GhostMat4::Identity();
+                bool isNew = false;
+                const size_t bi = batches.Find(cb, drawMesh, (unsigned int)m.textureId, a.first, runCount, isNew);
+                InstBatch& b = batches.list[bi];
+                if (isNew) { b.slot = slot++; b.model = world; }
+                b.inst.push_back(ToXform(world));
             }
             else
-                GhostDrawMesh(g_rhi, g_pipeline, DrawMeshOf(o), slot, (unsigned int)m.textureId, a.first, runCount);
-            slot++;
+            {
+                GhostUpdateObjectCB(g_pipeline, slot, &cb);
+                if (m.alphaMode == 2)                              // translucent: drawn later, back to front
+                {
+                    const GhostVec3 dv = o.position - eye;
+                    g_translucent.push_back({ drawMesh, slot, (unsigned int)m.textureId, a.first, runCount, dv.Dot(dv) });
+                }
+                else
+                    GhostDrawMesh(g_rhi, g_pipeline, drawMesh, slot, (unsigned int)m.textureId, a.first, runCount);
+                slot++;
+            }
             f = g;
+            
         }
     }
 
+    for (size_t i = 0; i < batches.used; i++)
+    {
+        InstBatch& b = batches.list[i];
+        if (b.meshId & kSkinBatchBit)
+        {
+            const int mesh = b.meshId & ~kSkinBatchBit;
+            GhostUpdateObjectCB(g_pipeline, b.slot, &b.key);
+            if (const GhostInstanceBuffer* ss = SkinStreamFor(mesh))
+                GhostDrawSkinnedBatch(g_rhi, g_pipeline, mesh, *ss, b.slot, b.tex, b.sinst.data(), (unsigned int)b.sinst.size(), b.first, b.count, false);
+            continue;
+        }
+        if (b.inst.size() == 1) b.key.model = b.model;
+        GhostUpdateObjectCB(g_pipeline, b.slot, &b.key);
+        if (b.inst.size() == 1)
+            GhostDrawMesh(g_rhi, g_pipeline, b.meshId, b.slot, b.tex, b.first, b.count);
+        else
+            GhostDrawMeshBatch(g_rhi, g_pipeline, b.meshId, b.slot, b.tex, b.inst.data(), (unsigned int)b.inst.size(), b.first, b.count);
+    }
 
     GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_FOLIAGE);
     GhostDrawStats_Cur().cat = GDC_FOLIAGE;
@@ -4118,7 +4459,14 @@ static void DrawSceneColor(const GhostMat4& view, const GhostMat4& proj, const G
     GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_TRANSLUCENT);
     GhostDrawStats_Cur().cat = GDC_TRANSLUCENT;
     for (const TransDraw& t : g_translucent)
-        GhostDrawMesh(g_rhi, g_pipeline, t.meshId, t.slot, t.tex, t.first, t.count, true);
+    {
+        if (t.skinned)
+        {
+            if (const GhostInstanceBuffer* ss = SkinStreamFor(t.meshId))
+                GhostDrawSkinnedBatch(g_rhi, g_pipeline, t.meshId, *ss, t.slot, t.tex, &t.sk, 1, t.first, t.count, true);
+        }
+        else GhostDrawMesh(g_rhi, g_pipeline, t.meshId, t.slot, t.tex, t.first, t.count, true);
+    }
     GhostDrawStats_Cur().cat = GDC_OBJECT;
     GhostObjProf_Mark(g_rhi, g_objProf, 0, PK_OTHER);
 }
@@ -4190,6 +4538,7 @@ static bool CaptureProbe(const GhostVolume& v, int slot)
     for (int f = 0; f < 6; f++)
     {
         g_rhi->BeginOffscreenFrame();                             // one submission per face, so draw slots and the scene buffer can be reused
+        GhostInstancing_Reset(g_pipeline);
         if (f == 0 && source == 0)                                // one shadow pass, centred on the probe, shared by all six faces
         {
             const float fitR = g_scene.shadowDistance * 0.5f;
@@ -4709,7 +5058,7 @@ static void RenderViewport(int vp)
     const bool preview = g_vp[vp].preview;
     if (preview) cam = BuildPreviewCamera(vp, s_previewCam) ? &s_previewCam : nullptr;
     if (!cam || !g_vp[vp].visible) return;
-
+    const bool ortho = !preview && cam->ortho != 0;
 
     if (!g_rhi->SetCurrentSurface(vp)) return;
 
@@ -4760,7 +5109,7 @@ static void RenderViewport(int vp)
     if (msaa) { if (GhostMSAA_Ensure(g_rhi, g_msaa, vp, rw, rh) != GHOST_OK) return; }
     else      GhostMSAA_Release(g_msaa, vp);
     // TAA targets follow the render size (freed again when TAA is off)
-    bool taa = g_taaOn && !g_smaaOn && !g_fxaaOn && !msaa && g_taa.ready && !preview;
+    bool taa = g_taaOn && !g_smaaOn && !g_fxaaOn && !msaa && g_taa.ready && !preview && !ortho;
     if (taa && GhostTAA_Ensure(g_rhi, g_taa, vp, rw, rh) != GHOST_OK) taa = false;
     if (g_lastRW[vp] != rw || g_lastRH[vp] != rh)      // resolution changed: the old TAA history is the wrong size/content
     {
@@ -4779,7 +5128,9 @@ static void RenderViewport(int vp)
 
 
     if (GhostPost_Ensure(g_rhi, g_post, vp, rw, rh) != GHOST_OK) return;    // 1x HDR scene color for this viewport
-    const GhostPostSettings postFx = preview ? GhostPostSettings() : QualityPost(EffectivePost(cam->position));   // Post Process Volumes, then Quality presets
+    GhostPostSettings pfx = preview ? GhostPostSettings() : QualityPost(EffectivePost(cam->position));
+    if (ortho) pfx.ssaoEnabled = pfx.ssgiEnabled = pfx.ssrEnabled = pfx.shaftEnabled = pfx.dofEnabled = pfx.mbEnabled = 0;   // perspective-only effects
+    const GhostPostSettings postFx = pfx;
     const bool ssrWant = !preview && g_post.ssrReady && postFx.ssrEnabled;
     GhostPost_SSRUpdateTargets(g_rhi, g_post, vp, ssrWant, rw, rh);        // history exists only while SSR is on
 
@@ -4787,12 +5138,20 @@ static void RenderViewport(int vp)
     // ---- Matrices ----
     GhostVec3 eye = cam->position;
     GhostVec3 forward = AnglesToDir(cam->yawDeg, cam->pitchDeg);
-    GhostVec3 worldUp = { 0.0f, 1.0f, 0.0f };
-    GhostVec3 right = worldUp.Cross(forward).Normalize();
-    GhostMat4 view = GhostMat4::LookAtLH(eye, eye + forward, worldUp);
+    GhostVec3 right, camUpV;
+    CameraBasis(cam->yawDeg, cam->pitchDeg, right, camUpV);              // was worldUp.Cross(forward): breaks looking straight up / down
+    GhostMat4 view = GhostMat4::LookAtLH(eye, eye + forward, camUpV);
     const float fovDeg = (mainView && !preview && g_world.fovOverride > 0.0f) ? g_world.fovOverride : cam->fovDeg;
-    const GhostMat4 projClean = GhostMat4::PerspectiveFovLH(fovDeg * d2r, (float)rw / (float)rh, g_world.nearPlane, g_world.farPlane);
-    GhostMat4 proj = projClean;                       // what gets drawn with: jittered while TAA is on
+    GhostMat4 projClean;
+    if (ortho)
+    {
+        const float oh = fmaxf(cam->orthoSize, 0.05f) * 2.0f;            // full height in units
+        const float half = OrthoDepth() * 0.5f;
+        projClean = GhostMat4::OrthoLH(oh * (float)rw / (float)rh, oh, -half, half);   // depth volume centred on the camera
+    }
+    else projClean = GhostMat4::PerspectiveFovLH(fovDeg * d2r, (float)rw / (float)rh, g_world.nearPlane, g_world.farPlane);
+    GhostMat4 proj = projClean;                    // what gets drawn with: jittered while TAA is on
+
     if (taa)
     {
         GhostTAA_NextJitter(g_taa, vp, g_taaSpeed, jx, jy);
@@ -4809,6 +5168,8 @@ static void RenderViewport(int vp)
         g_camU = forward.Cross(right);
         g_camF = forward;
         g_haveCam = true;
+        g_mainOrtho = ortho;                                              // NEW
+        g_orthoBack = ortho ? OrthoDepth() * 0.5f : 0.0f;                 // NEW
         g_mainRW = (int)rw;  g_mainRH = (int)rh;
         g_fitX = fx;  g_fitY = fy;  g_fitW = fw;  g_fitH = fh;
     }
@@ -4825,6 +5186,8 @@ static void RenderViewport(int vp)
     {
         g_rhi->BeginFrame(&clr, dsv);
     }
+    GhostInstancing_Reset(g_pipeline);
+
     GhostProf_Begin(g_prof, mainView && !preview);
     GhostObjProf_Begin(g_objProf, mainView && !preview);
     GhostProf_Mark(g_rhi, g_prof, GP_BEGIN);
@@ -4843,7 +5206,7 @@ static void RenderViewport(int vp)
         FillFogCB(sceneCB, eye, forward, right, proj, rw, rh, taa);
         FillSsrCB(sceneCB, vp, postFx);
         GhostProf_Mark(g_rhi, g_prof, GP_PRESHADOW);
-        RenderShadowPass(sceneCB, eye, forward, rw, rh, 1.0f / projClean.m[1][1], (float)rw / (float)rh);
+        RenderShadowPass(sceneCB, eye, forward, rw, rh, ortho ? 0.0f : 1.0f / projClean.m[1][1], (float)rw / (float)rh);
         GhostProf_Mark(g_rhi, g_prof, GP_SHADOW);
     }
     sceneCB.outP[0] = (float)(int)GhostFmt().mode;  sceneCB.outP[1] = GhostFmt().paperWhite;
@@ -4894,7 +5257,7 @@ GhostProf_Mark(g_rhi, g_prof, GP_SCENE);
     // ---- End of the HDR scene: bring it down to the 1x HDR target ----
     {
         ID3D12Resource* hdrRes = GhostPost_Resource(g_post, vp);
-        const bool fogOn = !preview && g_pipeline->fogPso && FogActive();
+        const bool fogOn = !preview && !ortho && g_pipeline->fogPso && FogActive();
         const bool aoOn = !preview && g_post.ssaoReady && postFx.ssaoEnabled;
         const bool giOn = !preview && g_post.ssgiReady && postFx.ssgiEnabled;
         const float proj6[6] = { proj.m[0][0], proj.m[1][1], proj.m[0][2], proj.m[1][2], proj.m[2][2], proj.m[2][3] };   // the matrix the scene was drawn with (jittered under TAA)
@@ -5006,7 +5369,7 @@ GhostProf_Mark(g_rhi, g_prof, GP_SCENE);
         }
         GhostProf_Mark(g_rhi, g_prof, GP_LENS);
         // ---- Overlay Filter FX: on the finished 1x image (after MSAA / TAA resolve), before bloom and the tone map ----
-        if (!preview && g_post.fxReady)
+        if (!preview && !ortho && g_post.fxReady)
         {
             static GhostFxJob fxJobs[GHOST_FX_MAX_PASSES];
             const int fxN = BuildOverlayJobs(vp, eye, forward, right, view, proj, projClean, rw, rh, fxJobs);

@@ -86,6 +86,9 @@ namespace GhostShell
         public float distance, heightOffset, minDist, maxDist;
         public float minPitchDeg, maxPitchDeg, smoothing;
         public float moveSpeed;
+        public int ortho;          // NEW
+        public float orthoSize;    // NEW
+        public int orthoView;      // NEW
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct GhostGameplayInfo
@@ -960,6 +963,9 @@ namespace GhostShell
         public static extern int GhostEngine_GetObjectTimes([Out] GhostObjTimeInfo[] buf, int maxCount);
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern void GhostEngine_GetBucketTimes([Out] float[] buf, int count);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int GhostEngine_ViewCommand(int cmd);
 
     }
 }

@@ -1051,7 +1051,99 @@ static GhostResult BuildFoliageScenePSO(ID3D12Device* device, GhostPipeline* p, 
     return GHOST_OK;
 }
 
-// Every draw that uses the main root signature binds the shadow maps (parameter 3)
+static const D3D12_INPUT_ELEMENT_DESC kInstLayout[7] =
+{
+    { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 40, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    { "INSTM",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1,  0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+    { "INSTM",    1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+    { "INSTM",    2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+};
+
+static GhostResult BuildInstancedScenePSO(ID3D12Device* device, GhostPipeline* p, ID3DBlob* ps, unsigned int samples)
+{
+    ComPtr<ID3DBlob> vs;
+    if (CompileShaderFromFile(ShaderPath(L"GhostVS.hlsl").c_str(), "InstancedVS", "vs_5_1", &vs) != GHOST_OK) return GHOST_FAIL;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+    d.pRootSignature = p->rootSignature.Get();
+    d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    d.InputLayout = { kInstLayout, 7 };
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.RTVFormats[0] = GHOST_DATA_FORMAT;
+    d.NumRenderTargets = 1;
+    d.SampleDesc.Count = samples < 1 ? 1 : samples;
+    d.SampleMask = UINT_MAX;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.RasterizerState.DepthClipEnable = TRUE;
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    d.DepthStencilState.DepthEnable = TRUE;
+    d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    d.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    ComPtr<ID3D12PipelineState> pso;
+    if (FAILED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) return GHOST_FAIL;
+    p->instPso = pso;
+    return GHOST_OK;
+}
+
+static const D3D12_INPUT_ELEMENT_DESC kSkinLayout[10] =
+{
+    { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },   // static mesh: colour + uv only
+    { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 40, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    { "SKINPOS",  0, DXGI_FORMAT_R32G32B32_FLOAT,    1,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },   // GhostSkinVert
+    { "SKINNRM",  0, DXGI_FORMAT_R32G32B32_FLOAT,    1, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    { "SKINJ",    0, DXGI_FORMAT_R16G16B16A16_UINT,  1, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    { "SKINW",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    { "INSTM",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2,  0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+    { "INSTM",    1, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 16, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+    { "INSTM",    2, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 32, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+    { "INSTBONE", 0, DXGI_FORMAT_R32_UINT,           2, 48, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+};
+
+// Opaque + translucent skinned scene PSOs. Rebuilt with the MSAA sample count. The old ones stay if this fails.
+static GhostResult BuildSkinnedScenePSOs(ID3D12Device* device, GhostPipeline* p, ID3DBlob* ps, unsigned int samples)
+{
+    ComPtr<ID3DBlob> vs;
+    if (CompileShaderFromFile(ShaderPath(L"GhostVS.hlsl").c_str(), "SkinnedVS", "vs_5_1", &vs) != GHOST_OK) return GHOST_FAIL;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+    d.pRootSignature = p->rootSignature.Get();
+    d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    d.InputLayout = { kSkinLayout, 10 };
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.RTVFormats[0] = GHOST_DATA_FORMAT;
+    d.NumRenderTargets = 1;
+    d.SampleDesc.Count = samples < 1 ? 1 : samples;
+    d.SampleMask = UINT_MAX;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.RasterizerState.DepthClipEnable = TRUE;
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    d.DepthStencilState.DepthEnable = TRUE;
+    d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    d.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC bd = d;                       // translucent: premultiplied, no depth write
+    D3D12_RENDER_TARGET_BLEND_DESC& tb = bd.BlendState.RenderTarget[0];
+    tb.BlendEnable = TRUE;
+    tb.SrcBlend = D3D12_BLEND_ONE;       tb.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;       tb.BlendOp = D3D12_BLEND_OP_ADD;
+    tb.SrcBlendAlpha = D3D12_BLEND_ONE;  tb.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;  tb.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    tb.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    bd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+
+    ComPtr<ID3D12PipelineState> a, b;
+    if (FAILED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&a))) ||
+        FAILED(device->CreateGraphicsPipelineState(&bd, IID_PPV_ARGS(&b)))) return GHOST_FAIL;
+    p->skinPso = a;
+    p->skinBlendPso = b;
+    return GHOST_OK;
+}
+
 // Every draw that uses the main root signature binds the shadow maps (parameter 3) and the material map table (parameter 4)
 static void BindShadowTable(ID3D12GraphicsCommandList* cmd, GhostPipeline* p)
 {
@@ -1242,7 +1334,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
 
     D3D12_DESCRIPTOR_RANGE mapRange = {};                       // gTex[256] : register(t0, space1)
     mapRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    mapRange.NumDescriptors = GHOST_MAX_TEXTURES;
+    mapRange.NumDescriptors = GHOST_MAX_TEXTURES + 1;
     mapRange.BaseShaderRegister = 0;
     mapRange.RegisterSpace = 1;
     mapRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
@@ -1337,7 +1429,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
         delete p; return GHOST_FAIL;
     }
     // ---- Shadow root signature: b0 object, b2 root constants (light matrix etc.), t0 texture (sprite alpha) ----
-    D3D12_ROOT_PARAMETER sp[3] = {};
+    D3D12_ROOT_PARAMETER sp[4] = {};
     sp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     sp[0].Descriptor.ShaderRegister = 0;
     sp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -1350,9 +1442,14 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
     sp[2].DescriptorTable.NumDescriptorRanges = 1;
     sp[2].DescriptorTable.pDescriptorRanges = &srvRange;
     sp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    sp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;        // bone matrices (t0, space2), vertex shader only
+    sp[3].Descriptor.ShaderRegister = 0;
+    sp[3].Descriptor.RegisterSpace = 2;
+    sp[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+
 
     D3D12_ROOT_SIGNATURE_DESC ssd = {};
-    ssd.NumParameters = 3;
+    ssd.NumParameters = 4;
     ssd.pParameters = sp;
     ssd.NumStaticSamplers = 4;
     ssd.pStaticSamplers = samplers;
@@ -1654,6 +1751,50 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
         }
     }
 
+    if (BuildInstancedScenePSO(device, p, ps.Get(), 1) != GHOST_OK)
+        OutputDebugStringA("[GhostX] Instancing shader failed: objects draw one at a time.\n");
+    {
+        ComPtr<ID3DBlob> isv;
+        if (CompileShaderFromFile(ShaderPath(L"GhostVS.hlsl").c_str(), "InstancedShadowVS", "vs_5_1", &isv) == GHOST_OK)
+        {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC d = shd;
+            d.VS = { isv->GetBufferPointer(), isv->GetBufferSize() };
+            d.InputLayout = { kInstLayout, 7 };
+            if (FAILED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p->instShadowPso)))) p->instShadowPso.Reset();
+        }
+    }
+    if (CreateUploadBuffer(device, (unsigned long long)GHOST_MAX_INSTANCES * sizeof(GhostInstanceXform), &p->instBuf) == GHOST_OK)
+    {
+        D3D12_RANGE none = { 0, 0 };
+        if (FAILED(p->instBuf->Map(0, &none, &p->instMapped))) p->instMapped = nullptr;
+    }
+
+    // ---- GPU skinning: PSOs, bone matrices, skinned instance stream ----
+    if (BuildSkinnedScenePSOs(device, p, ps.Get(), 1) != GHOST_OK)
+        OutputDebugStringA("[GhostX] Skinning shader failed: animated models use the CPU path.\n");
+    {
+        ComPtr<ID3DBlob> ssv;
+        if (CompileShaderFromFile(ShaderPath(L"GhostVS.hlsl").c_str(), "SkinnedShadowVS", "vs_5_1", &ssv) == GHOST_OK)
+        {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC d = shd;
+            d.VS = { ssv->GetBufferPointer(), ssv->GetBufferSize() };
+            d.InputLayout = { kSkinLayout, 10 };
+            if (FAILED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p->skinShadowPso)))) p->skinShadowPso.Reset();
+        }
+    }
+    if (CreateUploadBuffer(device, (unsigned long long)GHOST_MAX_BONE_MATS * 48ull, &p->boneBuf) != GHOST_OK) { delete p; return GHOST_FAIL; }
+    {
+        D3D12_RANGE none0 = { 0, 0 };
+        if (FAILED(p->boneBuf->Map(0, &none0, &p->boneMapped))) p->boneMapped = nullptr;
+    }
+    if (CreateUploadBuffer(device, (unsigned long long)GHOST_MAX_SKIN_INSTANCES * sizeof(GhostSkinInstance), &p->skinInstBuf) == GHOST_OK)
+    {
+        D3D12_RANGE none1 = { 0, 0 };
+        if (FAILED(p->skinInstBuf->Map(0, &none1, &p->skinInstMapped))) p->skinInstMapped = nullptr;
+    }
+
+
+
      // ---- Constant Buffer ----
     const unsigned long long cbSizeTotal = GHOST_OBJECT_CB_STRIDE * GHOST_MAX_OBJECTS;
 
@@ -1680,7 +1821,7 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
 
     // ---- CBV Heap ----
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
-    hd.NumDescriptors = GHOST_DATA_SRV_BASE + GHOST_MAX_TEXTURES;
+    hd.NumDescriptors = GHOST_DATA_SRV_BASE + GHOST_MAX_TEXTURES + 1;
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&p->cbvHeap));
@@ -1694,6 +1835,18 @@ GhostResult GhostPipelineCreate(IGhostRHI* rhi,
         D3D12_CPU_DESCRIPTOR_HANDLE nh = p->cbvHeap->GetCPUDescriptorHandleForHeapStart();
         nh.ptr += (SIZE_T)GHOST_DATA_SRV_BASE * p->srvIncrement;
         for (unsigned int i = 0; i < GHOST_MAX_TEXTURES; i++) { device->CreateShaderResourceView(nullptr, &nd, nh); nh.ptr += p->srvIncrement; }
+    }
+    {   // bone matrices: structured buffer SRV, 16-byte elements (3 per bone)
+        D3D12_SHADER_RESOURCE_VIEW_DESC bs = {};
+        bs.Format = DXGI_FORMAT_UNKNOWN;
+        bs.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        bs.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        bs.Buffer.FirstElement = 0;
+        bs.Buffer.NumElements = GHOST_MAX_BONE_MATS * 3;
+        bs.Buffer.StructureByteStride = 16;
+        D3D12_CPU_DESCRIPTOR_HANDLE bh = p->cbvHeap->GetCPUDescriptorHandleForHeapStart();
+        bh.ptr += (SIZE_T)GHOST_BONE_SRV_INDEX * p->srvIncrement;
+        device->CreateShaderResourceView(p->boneBuf.Get(), &bs, bh);
     }
     {   // probe slots: null cube descriptors, so the shadow/probe table is always fully valid
         D3D12_SHADER_RESOURCE_VIEW_DESC cd = {};
@@ -2373,6 +2526,7 @@ void GhostShadowBegin(IGhostRHI* rhi, GhostPipeline* p)
     cmd->SetDescriptorHeaps(1, heaps);
     cmd->SetPipelineState(p->shadowPso.Get());
     cmd->SetGraphicsRootSignature(p->shadowRootSig.Get());
+    if (p->boneBuf) cmd->SetGraphicsRootShaderResourceView(3, p->boneBuf->GetGPUVirtualAddress());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 }
 
@@ -2574,6 +2728,8 @@ GhostResult GhostRebuildScenePSOs(IGhostRHI* rhi, GhostPipeline* p, unsigned int
         return GHOST_FAIL;
 
     if (BuildFoliageScenePSO(device, p, ps.Get(), sampleCount) != GHOST_OK) p->foliagePso.Reset();
+    if (BuildInstancedScenePSO(device, p, ps.Get(), sampleCount) != GHOST_OK) p->instPso.Reset();
+    if (BuildSkinnedScenePSOs(device, p, ps.Get(), sampleCount) != GHOST_OK) { p->skinPso.Reset(); p->skinBlendPso.Reset(); }
     p->pso = nMain;                                            // the GPU is idle between frames, so the old ones can go
     p->skyPso = nSky;
     p->blendPso = nBlend;
@@ -2668,4 +2824,159 @@ void GhostShadowDrawInstanced(IGhostRHI* rhi, GhostPipeline* p, int meshId, unsi
  
     { const unsigned int ic = indexCount ? indexCount : m.indexCount; GhostDrawStats& st = GhostDrawStats_Cur(); st.shadowDraws++; st.shadowTris += (ic / 3) * instanceCount; }
     cmd->DrawIndexedInstanced(indexCount ? indexCount : m.indexCount, instanceCount, firstIndex, 0, 0);
+}
+
+// ============================================================
+//  Object instancing
+// ============================================================
+void GhostInstancing_Reset(GhostPipeline* p) { if (p) { p->instCursor = 0; p->skinInstCursor = 0; } }
+
+static bool PushInstances(GhostPipeline* p, const GhostInstanceXform* xf, unsigned int n, D3D12_VERTEX_BUFFER_VIEW& v)
+{
+    if (!p->instMapped || n == 0 || n > GHOST_MAX_INSTANCES - p->instCursor) return false;
+    memcpy((GhostInstanceXform*)p->instMapped + p->instCursor, xf, (size_t)n * sizeof(GhostInstanceXform));
+    v.BufferLocation = p->instBuf->GetGPUVirtualAddress() + (UINT64)p->instCursor * sizeof(GhostInstanceXform);
+    v.SizeInBytes = n * (UINT)sizeof(GhostInstanceXform);
+    v.StrideInBytes = (UINT)sizeof(GhostInstanceXform);
+    p->instCursor += n;
+    return true;
+}
+
+void GhostDrawMeshBatch(IGhostRHI* rhi, GhostPipeline* p, int meshId, unsigned int slot, unsigned int textureIndex,
+    const GhostInstanceXform* xf, unsigned int n, unsigned int firstIndex, unsigned int indexCount)
+{
+    if (!p->instPso || meshId < 0 || meshId >= (int)GHOST_MAX_MESHES || slot >= GHOST_MAX_OBJECTS) return;
+    const GhostMesh& m = p->meshes[meshId];
+    D3D12_VERTEX_BUFFER_VIEW iv = {};
+    if (!m.vb || !PushInstances(p, xf, n, iv)) return;
+
+    auto* cmd = rhi->GetCmdList();
+    ID3D12DescriptorHeap* heaps[] = { p->cbvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetPipelineState(p->instPso.Get());
+    cmd->SetGraphicsRootSignature(p->rootSignature.Get());
+    BindShadowTable(cmd, p);
+    cmd->SetGraphicsRootConstantBufferView(0, p->constantBuffer->GetGPUVirtualAddress() + slot * GHOST_OBJECT_CB_STRIDE);
+    cmd->SetGraphicsRootConstantBufferView(1, p->sceneBuffer->GetGPUVirtualAddress());
+    if (textureIndex >= p->textureCount) textureIndex = 0;
+    D3D12_GPU_DESCRIPTOR_HANDLE srv = p->cbvHeap->GetGPUDescriptorHandleForHeapStart();
+    srv.ptr += (UINT64)textureIndex * p->srvIncrement;
+    cmd->SetGraphicsRootDescriptorTable(2, srv);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = p->rtvOverrideActive ? p->rtvOverride : rhi->GetRTV();
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv = GhostGetDSV(p, rhi->GetCurrentSurface());
+    cmd->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+
+    D3D12_VERTEX_BUFFER_VIEW vbs[2] = { m.vbView, iv };
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->IASetVertexBuffers(0, 2, vbs);
+    cmd->IASetIndexBuffer(&m.ibView);
+
+    const unsigned int ic = indexCount ? indexCount : m.indexCount;
+    GhostDrawStats& st = GhostDrawStats_Cur();
+    st.instDraws++; st.instTris += (ic / 3) * n; st.catDraws[st.cat & 7]++; st.catTris[st.cat & 7] += (ic / 3) * n;
+    cmd->DrawIndexedInstanced(ic, n, firstIndex, 0, 0);
+}
+
+void GhostShadowDrawBatch(IGhostRHI* rhi, GhostPipeline* p, int meshId, unsigned int slot, unsigned int textureIndex,
+    const GhostInstanceXform* xf, unsigned int n, unsigned int firstIndex, unsigned int indexCount)
+{
+    if (!p->instShadowPso || meshId < 0 || meshId >= (int)GHOST_MAX_MESHES || slot >= GHOST_SHADOW_CB_SLOTS) return;
+    const GhostMesh& m = p->meshes[meshId];
+    D3D12_VERTEX_BUFFER_VIEW iv = {};
+    if (!m.vb || !PushInstances(p, xf, n, iv)) return;
+
+    auto* cmd = rhi->GetCmdList();
+    cmd->SetPipelineState(p->instShadowPso.Get());
+    cmd->SetGraphicsRootConstantBufferView(0, p->shadowCB->GetGPUVirtualAddress() + slot * GHOST_OBJECT_CB_STRIDE);
+    if (textureIndex >= p->textureCount) textureIndex = 0;
+    D3D12_GPU_DESCRIPTOR_HANDLE srv = p->cbvHeap->GetGPUDescriptorHandleForHeapStart();
+    srv.ptr += (UINT64)textureIndex * p->srvIncrement;
+    cmd->SetGraphicsRootDescriptorTable(2, srv);
+    D3D12_VERTEX_BUFFER_VIEW vbs[2] = { m.vbView, iv };
+    cmd->IASetVertexBuffers(0, 2, vbs);
+    cmd->IASetIndexBuffer(&m.ibView);
+
+    const unsigned int ic = indexCount ? indexCount : m.indexCount;
+    GhostDrawStats& st = GhostDrawStats_Cur();
+    st.shadowDraws++; st.shadowTris += (ic / 3) * n;
+    cmd->DrawIndexedInstanced(ic, n, firstIndex, 0, 0);
+    cmd->SetPipelineState(p->shadowPso.Get());          // restore for the next single draw
+}
+
+// ============================================================
+//  GPU skinning draws
+// ============================================================
+static bool PushSkinInstances(GhostPipeline* p, const GhostSkinInstance* xf, unsigned int n, D3D12_VERTEX_BUFFER_VIEW& v)
+{
+    if (!p->skinInstMapped || n == 0 || n > GHOST_MAX_SKIN_INSTANCES - p->skinInstCursor) return false;
+    memcpy((GhostSkinInstance*)p->skinInstMapped + p->skinInstCursor, xf, (size_t)n * sizeof(GhostSkinInstance));
+    v.BufferLocation = p->skinInstBuf->GetGPUVirtualAddress() + (UINT64)p->skinInstCursor * sizeof(GhostSkinInstance);
+    v.SizeInBytes = n * (UINT)sizeof(GhostSkinInstance);
+    v.StrideInBytes = (UINT)sizeof(GhostSkinInstance);
+    p->skinInstCursor += n;
+    return true;
+}
+
+void GhostDrawSkinnedBatch(IGhostRHI* rhi, GhostPipeline* p, int meshId, const GhostInstanceBuffer& stream,
+    unsigned int slot, unsigned int textureIndex, const GhostSkinInstance* xf, unsigned int n,
+    unsigned int firstIndex, unsigned int indexCount, bool translucent)
+{
+    ID3D12PipelineState* pso = (translucent && p->skinBlendPso) ? p->skinBlendPso.Get() : p->skinPso.Get();
+    if (!pso || !stream.res || meshId < GHOST_MESH_COUNT || meshId >= (int)GHOST_MAX_MESHES || slot >= GHOST_MAX_OBJECTS) return;
+    const GhostMesh& m = p->meshes[meshId];
+    D3D12_VERTEX_BUFFER_VIEW iv = {};
+    if (!m.vb || !PushSkinInstances(p, xf, n, iv)) return;
+
+    auto* cmd = rhi->GetCmdList();
+    ID3D12DescriptorHeap* heaps[] = { p->cbvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetPipelineState(pso);
+    cmd->SetGraphicsRootSignature(p->rootSignature.Get());
+    BindShadowTable(cmd, p);                                    // also binds the gTex table, which now holds the bone buffer
+    cmd->SetGraphicsRootConstantBufferView(0, p->constantBuffer->GetGPUVirtualAddress() + slot * GHOST_OBJECT_CB_STRIDE);
+    cmd->SetGraphicsRootConstantBufferView(1, p->sceneBuffer->GetGPUVirtualAddress());
+    if (textureIndex >= p->textureCount) textureIndex = 0;
+    D3D12_GPU_DESCRIPTOR_HANDLE srv = p->cbvHeap->GetGPUDescriptorHandleForHeapStart();
+    srv.ptr += (UINT64)textureIndex * p->srvIncrement;
+    cmd->SetGraphicsRootDescriptorTable(2, srv);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = p->rtvOverrideActive ? p->rtvOverride : rhi->GetRTV();
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv = GhostGetDSV(p, rhi->GetCurrentSurface());
+    cmd->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+
+    D3D12_VERTEX_BUFFER_VIEW vbs[3] = { m.vbView, stream.view, iv };
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->IASetVertexBuffers(0, 3, vbs);
+    cmd->IASetIndexBuffer(&m.ibView);
+
+    const unsigned int ic = indexCount ? indexCount : m.indexCount;
+    GhostDrawStats& st = GhostDrawStats_Cur();
+    st.instDraws++; st.instTris += (ic / 3) * n; st.catDraws[st.cat & 7]++; st.catTris[st.cat & 7] += (ic / 3) * n;
+    cmd->DrawIndexedInstanced(ic, n, firstIndex, 0, 0);
+}
+
+void GhostShadowDrawSkinnedBatch(IGhostRHI* rhi, GhostPipeline* p, int meshId, const GhostInstanceBuffer& stream,
+    unsigned int slot, unsigned int textureIndex, const GhostSkinInstance* xf, unsigned int n,
+    unsigned int firstIndex, unsigned int indexCount)
+{
+    if (!p->skinShadowPso || !stream.res || meshId < GHOST_MESH_COUNT || meshId >= (int)GHOST_MAX_MESHES || slot >= GHOST_SHADOW_CB_SLOTS) return;
+    const GhostMesh& m = p->meshes[meshId];
+    D3D12_VERTEX_BUFFER_VIEW iv = {};
+    if (!m.vb || !PushSkinInstances(p, xf, n, iv)) return;
+
+    auto* cmd = rhi->GetCmdList();
+    cmd->SetPipelineState(p->skinShadowPso.Get());
+    cmd->SetGraphicsRootConstantBufferView(0, p->shadowCB->GetGPUVirtualAddress() + slot * GHOST_OBJECT_CB_STRIDE);
+    if (textureIndex >= p->textureCount) textureIndex = 0;
+    D3D12_GPU_DESCRIPTOR_HANDLE srv = p->cbvHeap->GetGPUDescriptorHandleForHeapStart();
+    srv.ptr += (UINT64)textureIndex * p->srvIncrement;
+    cmd->SetGraphicsRootDescriptorTable(2, srv);
+    D3D12_VERTEX_BUFFER_VIEW vbs[3] = { m.vbView, stream.view, iv };
+    cmd->IASetVertexBuffers(0, 3, vbs);
+    cmd->IASetIndexBuffer(&m.ibView);
+
+    const unsigned int ic = indexCount ? indexCount : m.indexCount;
+    GhostDrawStats& st = GhostDrawStats_Cur();
+    st.shadowDraws++; st.shadowTris += (ic / 3) * n;
+    cmd->DrawIndexedInstanced(ic, n, firstIndex, 0, 0);
+    cmd->SetPipelineState(p->shadowPso.Get());                  // restore for the next single draw
 }

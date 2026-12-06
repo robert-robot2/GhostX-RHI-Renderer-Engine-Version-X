@@ -147,6 +147,9 @@ GHOST_FOG_SRV_BASE + 2;                                                // t12..t
 constexpr unsigned int GHOST_DATA_SRV_BASE =
 GHOST_SSR_SRV_BASE + 2;                                                // t14 onward
 
+constexpr unsigned int GHOST_MAX_BONE_MATS = 131072;      // 3x4 matrices (48 bytes): 6 MB, shared by every animated model
+constexpr unsigned int GHOST_BONE_SRV_INDEX = GHOST_DATA_SRV_BASE + GHOST_MAX_TEXTURES;   // one descriptor after the gTex table
+constexpr unsigned int GHOST_MAX_SKIN_INSTANCES = 65536;  // per command list (main pass + every shadow slice), 4 MB
 
 struct GhostMesh
 {
@@ -188,6 +191,20 @@ struct GhostPipeline
     ComPtr<ID3D12PipelineState> addPso;         // Tile Map layers 1..n: added on top of layer 0 (same depth)
     ComPtr<ID3D12PipelineState> foliagePso;         // instanced scene draw (null if the foliage shader failed: foliage stays off)
     ComPtr<ID3D12PipelineState> foliageShadowPso;   // instanced shadow draw
+    // ---- Object instancing ----
+    ComPtr<ID3D12PipelineState> instPso;
+    ComPtr<ID3D12PipelineState> instShadowPso;
+    ComPtr<ID3D12Resource>      instBuf;            // per-frame transforms, appended per batch
+    void* instMapped = nullptr;
+    unsigned int instCursor = 0;
+        // ---- GPU skinning ----
+    ComPtr<ID3D12PipelineState> skinPso, skinBlendPso, skinShadowPso;
+    ComPtr<ID3D12Resource>      boneBuf;            // GHOST_MAX_BONE_MATS x 48 bytes, persistently mapped
+    void* boneMapped = nullptr;
+    ComPtr<ID3D12Resource>      skinInstBuf;        // per-frame instance records (model rows + bone base)
+    void* skinInstMapped = nullptr;
+    unsigned int skinInstCursor = 0;
+
     ComPtr<ID3D12PipelineState> iconPso;
     GhostMesh meshes[GHOST_MAX_MESHES + GHOST_MAX_SKINS + GHOST_MAX_TILEMAPS];   // then skin slots, then Tile Map slots
     void* tileVBMapped[GHOST_MAX_TILEMAPS] = {};     // Tile Map meshes keep their upload buffers mapped, so sculpting only copies bytes
@@ -377,3 +394,32 @@ void GhostOverlayBegin(GhostPipeline* pipeline);               // once per viewp
 void GhostDrawOverlay(IGhostRHI* rhi, GhostPipeline* pipeline, const std::vector<GhostOverlayVertex>& verts,
     int mode, int textureId);
 void GhostLoadNote(const char* kind, const char* name);   // defined in GhostEngine.cpp: tells the loader what is being loaded
+
+// ---- Object instancing: one draw for objects that differ only by transform ----
+constexpr unsigned int GHOST_MAX_INSTANCES = 65536;     // 2048 casters x 16 shadow slices, plus the main pass
+struct GhostInstanceXform { float row[3][4]; };         // top three rows of the model matrix
+
+inline bool GhostInstancing_Ready(const GhostPipeline* p) { return p && p->instPso && p->instMapped; }
+inline bool GhostInstancing_ShadowReady(const GhostPipeline* p) { return p && p->instShadowPso && p->instMapped; }
+
+void GhostInstancing_Reset(GhostPipeline* p);           // once per command list, before any drawing
+void GhostDrawMeshBatch(IGhostRHI* rhi, GhostPipeline* p, int meshId, unsigned int slot, unsigned int textureIndex,
+    const GhostInstanceXform* xf, unsigned int n, unsigned int firstIndex, unsigned int indexCount);
+void GhostShadowDrawBatch(IGhostRHI* rhi, GhostPipeline* p, int meshId, unsigned int slot, unsigned int textureIndex,
+    const GhostInstanceXform* xf, unsigned int n, unsigned int firstIndex, unsigned int indexCount);
+
+// ---- GPU skinning ----
+struct GhostSkinInstance { float row[3][4]; unsigned int boneBase, pad[3]; };      // 64 bytes
+static_assert(sizeof(GhostSkinInstance) == 64, "GhostSkinInstance must match kSkinLayout");
+
+inline bool GhostSkinning_Ready(const GhostPipeline* p) { return p && p->skinPso && p->boneMapped && p->skinInstMapped; }
+inline bool GhostSkinning_ShadowReady(const GhostPipeline* p) { return p && p->skinShadowPso && p->boneMapped && p->skinInstMapped; }
+inline float* GhostBoneBuffer(GhostPipeline* p) { return (float*)p->boneMapped; }   // 12 floats per bone
+
+// stream = the per-vertex skin stream of meshId (GhostSkinVert array uploaded with GhostInstanceBuffer_Update)
+void GhostDrawSkinnedBatch(IGhostRHI* rhi, GhostPipeline* p, int meshId, const GhostInstanceBuffer& stream,
+    unsigned int slot, unsigned int textureIndex, const GhostSkinInstance* xf, unsigned int n,
+    unsigned int firstIndex, unsigned int indexCount, bool translucent);
+void GhostShadowDrawSkinnedBatch(IGhostRHI* rhi, GhostPipeline* p, int meshId, const GhostInstanceBuffer& stream,
+    unsigned int slot, unsigned int textureIndex, const GhostSkinInstance* xf, unsigned int n,
+    unsigned int firstIndex, unsigned int indexCount);

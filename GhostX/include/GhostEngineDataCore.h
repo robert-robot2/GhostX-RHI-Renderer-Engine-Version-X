@@ -37,6 +37,7 @@ void GhostEngine_Tick()
     g_prev = curr;
     g_timeSec = fmodf(g_timeSec + (dt > 0.25f ? 0.25f : dt), 3600.0f);
     g_lastDt = dt > 0.25f ? 0.25f : dt;
+
     if (dt > 1e-5f)
     {
         const float inst = 1.0f / dt;
@@ -134,9 +135,10 @@ void GhostEngine_Tick()
     const bool editing = g_playState == GhostPlayState::Editing;
     const bool playing = g_playState == GhostPlayState::Playing;
     const bool lookEnabled = g_inputEnabled && (editing || playing);
-    const bool applyLook = editing || orbitCam;      // while playing, only an orbit camera is turned by the engine
+    const bool lockedAxisView = playing && cam && cam->ortho && cam->orthoView != 0;
+    const bool applyLook = (editing || orbitCam) && !lockedAxisView;
     const float toRad = GHOST_PI / 180.0f;
-
+    const float poleLim = (cam && cam->ortho) ? GHOST_PI * 0.5f : GHOST_PI * 0.49f;
     if (lookEnabled && (GetAsyncKeyState(VK_RBUTTON) & 0x8000))
     {
         if (!g_looking)
@@ -157,8 +159,8 @@ void GhostEngine_Tick()
             {
                 g_yaw += dx * lookSens;
                 g_pitch -= dy * lookSens;
-                float hi = orbitCam ? cam->maxPitchDeg * toRad : GHOST_PI * 0.49f;
-                float lo = orbitCam ? cam->minPitchDeg * toRad : -GHOST_PI * 0.49f;
+                float hi = orbitCam ? cam->maxPitchDeg * toRad : poleLim;
+                float lo = orbitCam ? cam->minPitchDeg * toRad : -poleLim;
                 if (g_pitch > hi) g_pitch = hi;
                 if (g_pitch < lo) g_pitch = lo;
             }
@@ -170,7 +172,7 @@ void GhostEngine_Tick()
         g_looking = false;
         ShowCursor(TRUE);
     }
-    if (playing && orbitCam && g_inputEnabled && GhostPad_Connected())      // right stick orbits, triggers zoom
+    if (playing && orbitCam && !lockedAxisView && g_inputEnabled && GhostPad_Connected())
     {
         const float rx = GhostPad_Axis(GHOST_PAD_AXIS_RX), ry = GhostPad_Axis(GHOST_PAD_AXIS_RY);
         if (rx != 0.0f || ry != 0.0f)
@@ -200,11 +202,14 @@ void GhostEngine_Tick()
     };
     forward = forward.Normalize();
     GhostVec3 worldUp = { 0.0f, 1.0f, 0.0f };
-    GhostVec3 right = worldUp.Cross(forward).Normalize();   // was forward.Cross(worldUp)
+    GhostVec3 right = { cosf(g_yaw), 0.0f, -sinf(g_yaw) };          // was worldUp.Cross(forward)
+    const bool orthoCam = cam && cam->ortho;
+    const GhostVec3 fwdMove = orthoCam ? forward.Cross(right) : forward;   // ortho: W / S pan up / down the screen
     float speed = moveSpeed * dt;
+    if (orthoCam) speed *= fmaxf(cam->orthoSize * 0.3f, 0.2f);
 
-    if (down(g_flyKeys[0]))  g_eye = g_eye + forward * speed;
-    if (down(g_flyKeys[1]))  g_eye = g_eye - forward * speed;
+    if (down(g_flyKeys[0]))  g_eye = g_eye + fwdMove * speed;
+    if (down(g_flyKeys[1]))  g_eye = g_eye - fwdMove * speed;
     if (down(g_flyKeys[2]))  g_eye = g_eye - right * speed;
     if (down(g_flyKeys[3]))  g_eye = g_eye + right * speed;
     if (down(g_flyKeys[4]) || down(g_flyKeys[5])) g_eye.y += speed;
@@ -215,6 +220,12 @@ void GhostEngine_Tick()
         cam->position = g_eye;
         cam->yawDeg = fmodf(g_yaw * (180.0f / GHOST_PI), 360.0f);
         cam->pitchDeg = g_pitch * (180.0f / GHOST_PI);
+        if (cam->orthoView != 0)
+        {
+            float vy = 0.0f, vpch = 0.0f;
+            OrthoViewAngles(cam->orthoView, vy, vpch);
+            if (fabsf(AngleDiffDeg(cam->yawDeg, vy)) > 0.01f || fabsf(cam->pitchDeg - vpch) > 0.01f) cam->orthoView = 0;
+        }
     }
     UpdateOrbitCameras(dt, g_playState != GhostPlayState::Editing);
     UpdateSprites(dt); // animation clips run in the editor and while playing
@@ -291,6 +302,7 @@ void GhostEngine_Shutdown()
     GhostProf_Shutdown(g_prof);
     GhostObjProf_Shutdown(g_objProf);
     GhostPipelineDestroy(g_pipeline);
+    ReleaseAllSkinStreams();
     g_pipeline = nullptr;
 
     if (g_rhi)
@@ -527,6 +539,12 @@ int GhostEngine_AddCamera(int mode, int sx, int sy)
     {
         c->yawDeg = a->yawDeg; c->pitchDeg = a->pitchDeg; c->fovDeg = a->fovDeg;
     }
+    if (mode == 2)                                      // Orthographic camera: starts as a Front view
+    {
+        c->ortho = 1; c->orthoSize = 5.0f; c->orthoView = 1;
+        OrthoViewAngles(1, c->yawDeg, c->pitchDeg);
+        c->name = "Ortho Camera " + std::to_string(c->id);
+    }
     if (mode == 1)
     {
         c->mode = 1;
@@ -552,7 +570,8 @@ int GhostEngine_GetCamera(int id, GhostCameraInfo* out)
                      c.resW, c.resH,
                      c.mode, c.targetId,
                      c.distance, c.heightOffset, c.minDist, c.maxDist,
-                     c.minPitchDeg, c.maxPitchDeg, c.smoothing, c.moveSpeed };
+                     c.minPitchDeg, c.maxPitchDeg, c.smoothing, c.moveSpeed,
+                c.ortho, c.orthoSize, c.orthoView };
             return 1;
         }
     return 0;
@@ -566,8 +585,22 @@ void GhostEngine_SetCamera(const GhostCameraInfo* in)
         if (c.id == in->id)
         {
             c.position = { in->px, in->py, in->pz };
-            c.yawDeg = in->yawDeg;
-            c.pitchDeg = clampf(in->pitchDeg, -88.0f, 88.0f);
+            const int oldView = c.orthoView;
+            c.ortho = in->ortho ? 1 : 0;
+            c.orthoSize = clampf(in->orthoSize, 0.05f, 10000.0f);
+            int view = in->orthoView < 0 ? 0 : (in->orthoView > 6 ? 6 : in->orthoView);
+            float yaw = in->yawDeg, pitch = in->pitchDeg;
+            if (view != 0 && view != oldView) OrthoViewAngles(view, yaw, pitch);          // a new preset sets the angles
+            else if (view != 0)                                                          // editing yaw / pitch releases the preset
+            {
+                float vy = 0.0f, vpch = 0.0f;
+                OrthoViewAngles(view, vy, vpch);
+                if (fabsf(AngleDiffDeg(yaw, vy)) > 0.01f || fabsf(pitch - vpch) > 0.01f) view = 0;
+            }
+            c.orthoView = view;
+            c.yawDeg = yaw;
+            const float lim = (c.ortho || view != 0) ? 90.0f : 88.0f;
+            c.pitchDeg = clampf(pitch, -lim, lim);
             c.fovDeg = clampf(in->fovDeg, 10.0f, 120.0f);
             if (in->resW <= 0 || in->resH <= 0) { c.resW = 0; c.resH = 0; }
             else { c.resW = (int)clampf((float)in->resW, 16.0f, 4096.0f); c.resH = (int)clampf((float)in->resH, 16.0f, 4096.0f); }
@@ -598,6 +631,59 @@ void GhostEngine_SetActiveCamera(int id)
 
 int GhostEngine_GetActiveCamera() { return g_scene.activeCameraId; }
 
+static void ViewPivot(const GhostCamera& c, const GhostVec3& fwd, GhostVec3& pivot, float& dist)
+{
+    GhostVec3* sp = (g_scene.selectedId && g_scene.selectedId != c.id) ? EntityPosition(g_scene.selectedId) : nullptr;
+    if (sp) { pivot = *sp; dist = fmaxf((pivot - c.position).Length(), 2.0f); }      // orbit around the selection
+    else { dist = 10.0f; pivot = c.position + fwd * dist; }                          // otherwise around a point ahead
+}
+
+static void EnterOrtho(GhostCamera& c, float dist)      // keeps roughly the same framing as the perspective view
+{
+    c.ortho = 1;
+    const float s = dist * tanf(c.fovDeg * 0.5f * (GHOST_PI / 180.0f));
+    c.orthoSize = s < 0.5f ? 0.5f : (s > 5000.0f ? 5000.0f : s);
+}
+
+int GhostEngine_ViewCommand(int cmd)
+{
+    if (g_playState != GhostPlayState::Editing) return 0;
+    GhostCamera* c = InputCamera();
+    if (!c) return 0;
+
+    const GhostVec3 fwd0 = AnglesToDir(c->yawDeg, c->pitchDeg);
+    GhostVec3 pivot; float dist;
+    ViewPivot(*c, fwd0, pivot, dist);
+    float yaw = c->yawDeg, pitch = c->pitchDeg;
+    int view = c->orthoView;
+    const float step = 15.0f;
+
+    if (cmd >= 1 && cmd <= 6) { view = cmd; OrthoViewAngles(cmd, yaw, pitch); if (!c->ortho) EnterOrtho(*c, dist); }
+    else if (cmd == 12)             // opposite side
+    {
+        if (view != 0) { view = (view & 1) ? view + 1 : view - 1; OrthoViewAngles(view, yaw, pitch); }
+        else { yaw += 180.0f; pitch = -pitch; }
+    }
+    else if (cmd == 8) { yaw += step;   view = 0; }       // orbit left  (the camera moves left)
+    else if (cmd == 9) { yaw -= step;   view = 0; }       // orbit right
+    else if (cmd == 10) { pitch -= step; view = 0; }       // orbit up    (the camera moves up)
+    else if (cmd == 11) { pitch += step; view = 0; }       // orbit down
+    else if (cmd == 7) { if (c->ortho) c->ortho = 0; else EnterOrtho(*c, dist); return 1; }
+    else if (cmd == 13 || cmd == 14)
+    {
+        const float k = cmd == 13 ? 0.8f : 1.25f;
+        if (c->ortho) { const float s = c->orthoSize * k; c->orthoSize = s < 0.05f ? 0.05f : (s > 10000.0f ? 10000.0f : s); }
+        else c->position = c->position + fwd0 * ((cmd == 13 ? 1.0f : -1.0f) * fmaxf(c->moveSpeed * 0.3f, 0.25f) * 3.0f);
+        return 1;
+    }
+    else return 0;
+
+    pitch = pitch < -90.0f ? -90.0f : (pitch > 90.0f ? 90.0f : pitch);
+    c->yawDeg = yaw; c->pitchDeg = pitch; c->orthoView = view;
+    c->position = pivot - AnglesToDir(yaw, pitch) * dist;                    // orbit around the pivot
+    if (view >= 1) g_viewCfg.gridPlane = (view <= 2) ? 1 : ((view <= 4) ? 2 : 0);   // grid follows the view: XY, YZ or XZ
+    return 1;
+}
 
 // ============================================================
 //  Exported: video
@@ -1524,6 +1610,23 @@ static void UpdateAnimModifiers(GhostObject& o, const GhostAnimAsset& a, AnimRt&
     an.scaleMul = { sxz, sy, sxz };
 }
 
+// Folds the engine axis conversion + import scale into 3x4 bone matrices (what SkinBlend in GhostVS.hlsl expects)
+static void PackSkinBones(const GhostSkinData& sk, const std::vector<float>& bm, float* dst)
+{
+    const int   B = sk.BoneCount();
+    const float s = sk.scale;
+    const int   src[3] = { 0, sk.zUp ? 2 : 1, sk.zUp ? 1 : 2 };            // engine row r comes from source row src[r]
+    const float mul[3] = { s, s, sk.zUp ? s : -s };                        // Y up mirrors Z, Z up swaps Y / Z
+    for (int b = 0; b < B; b++)
+    {
+        const float* m = &bm[(size_t)b * 16];
+        float* o = dst + (size_t)b * 12;
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 4; c++) o[r * 4 + c] = m[src[r] * 4 + c] * mul[r];
+    }
+}
+static std::vector<float> g_packA, g_packB;
+
 static void UpdateAnimators(float dt)
 {
     if (!g_rhi || !g_pipeline) return;
@@ -1625,8 +1728,53 @@ static void UpdateAnimators(float dt)
         }
 
         SkinInst& si = g_skinInst[o.id];
+
+        if (g_gpuSkin && GhostSkinning_Ready(g_pipeline))
+        {
+            const unsigned int B = (unsigned int)sk.BoneCount();
+            if (si.boneBase < 0 || si.meshId != o.meshId || si.boneCount != (int)B)
+            {
+                BoneFree(si.boneBase, (unsigned int)si.boneCount);
+                if (si.slot >= 0) { GhostReleaseSkinMesh(g_pipeline, si.slot); g_skinSlotUsed[si.slot] = false; }   // left over from the CPU path
+                si = SkinInst();
+                const GhostMesh& gm = g_pipeline->meshes[o.meshId];
+                const int base = B > 0 ? BoneAlloc(B) : -1;
+                if (base < 0 || gm.cpuVerts.size() != sk.verts.size() || !SkinStreamOf(o.meshId, sk))
+                {
+                    BoneFree(base, B);
+                    g_skinInst.erase(o.id);                                    // draws the static rest pose
+                    continue;
+                }
+                si.boneBase = base; si.boneCount = (int)B; si.meshId = o.meshId;
+            }
+            si.seen = true;
+            if (!blending && si.lastAnim == keyAnim && si.lastClip == keyClip && fabsf(si.lastTime - time) < 1e-5f) continue;
+            if (si.lastAnim != keyAnim || si.lastClip != keyClip)
+            {
+                char msg[256];
+                snprintf(msg, sizeof msg, "[GhostX] 3D clip \"%s\": %d of %d tracks match the skeleton, %.2f s (GPU, bones %d)\n",
+                    clipName.c_str(), GhostSkin_CountMatches(sk, *sc), (int)sc->tracks.size(), sc->duration, (int)B);
+                OutputDebugStringA(msg);
+            }
+            si.lastAnim = keyAnim; si.lastClip = keyClip; si.lastTime = time;
+
+            g_packA.resize((size_t)B * 12);
+            GhostSkin_Pose(sk, sc.get(), time, g_boneScratch);
+            PackSkinBones(sk, g_boneScratch, g_packA.data());
+            if (blending)                                                      // lerp(old, new, w): same as blending the vertices
+            {
+                g_packB.resize((size_t)B * 12);
+                GhostSkin_Pose(sk, from.get(), fromTime, g_boneScratch);
+                PackSkinBones(sk, g_boneScratch, g_packB.data());
+                for (size_t k = 0; k < g_packA.size(); k++) g_packA[k] = g_packB[k] + (g_packA[k] - g_packB[k]) * blendW;
+            }
+            memcpy(GhostBoneBuffer(g_pipeline) + (size_t)si.boneBase * 12, g_packA.data(), g_packA.size() * sizeof(float));   // write-only into upload memory
+            continue;
+        }
+
         if (si.slot < 0 || si.meshId != o.meshId)
         {
+            if (si.boneBase >= 0) { BoneFree(si.boneBase, (unsigned)si.boneCount); si.boneBase = -1; } // CPU Fallback
             if (si.slot >= 0) { GhostReleaseSkinMesh(g_pipeline, si.slot); g_skinSlotUsed[si.slot] = false; }
             int slot = -1;
             for (int s2 = 0; s2 < (int)GHOST_MAX_SKINS; s2++) if (!g_skinSlotUsed[s2]) { slot = s2; break; }
@@ -2495,6 +2643,7 @@ int GhostEngine_FocusSelected()
         const float ex = fabsf((mx.x - mn.x) * o->scale.x), ey = fabsf((mx.y - mn.y) * o->scale.y), ez = fabsf((mx.z - mn.z) * o->scale.z);
         radius = 0.5f * sqrtf(ex * ex + ey * ey + ez * ez);
     }
+    if (cam->ortho) cam->orthoSize = fmaxf(radius * 1.3f, 0.5f);
     const float dist = fmaxf(radius * 2.5f, 2.0f);
     cam->position = center - AnglesToDir(cam->yawDeg, cam->pitchDeg) * dist;
     return 1;
@@ -2556,6 +2705,12 @@ void GhostEngine_MouseWheel(int delta)
     if (g_playState == GhostPlayState::Editing)       // wheel = dolly, right mouse + wheel = fly speed
     {
         GhostCamera* c = InputCamera();
+        if (c && c->ortho)
+        {
+            const float s = c->orthoSize * powf(0.88f, notches);
+            c->orthoSize = s < 0.05f ? 0.05f : (s > 10000.0f ? 10000.0f : s);
+            return;
+        }
         if (!c) return;
         GhostVec3 tgt;
         if (c->mode == 1 && ResolveOrbitTarget(*c, tgt))
@@ -3479,6 +3634,8 @@ int GhostEngine_ReimportModel(int meshId, int useStored, float scale, float fitS
     std::string regWarn;
     cur = BuildMeshInfo(r, name, old.source, file, regWarn);
     ReleaseSkinInstancesOfMesh(meshId);
+    ReleaseSkinStream(meshId);                      // the new skin weights get uploaded the next time it animates
+
     if (r.skin)
     {
         g_skinByMesh[meshId] = r.skin;
@@ -4633,7 +4790,12 @@ static void FoliageBuildShadowCasters(const GhostVec3& eye, const GhostVec3& for
 {
     out.clear();
     if (!g_pipeline || !g_pipeline->foliagePso || !g_pipeline->foliageShadowPso) return;
-    const GhostMat4 camView = GhostMat4::LookAtLH(eye, eye + forward, GhostVec3(0, 1, 0));   // billboards face the camera in the shadow map too
+    //billboard foliage shadows looking straight down
+    const GhostVec3 camUp = fabsf(forward.y) > 0.999f ? GhostVec3(0, 0, 1) : GhostVec3(0, 1, 0);
+    const GhostMat4 camView = GhostMat4::LookAtLH(eye, eye + forward, camUp);     // was: (0,1,0)
+    //    const GhostMat4 camView = GhostMat4::LookAtLH(eye, eye + forward, GhostVec3(0, 1, 0));  
+
+
     static std::vector<const FoliageGpuChunk*> vis;
     for (GhostFoliageLayer& L : GhostFoliage_Set().layers)
     {

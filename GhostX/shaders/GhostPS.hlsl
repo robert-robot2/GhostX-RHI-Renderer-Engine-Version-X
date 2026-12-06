@@ -865,6 +865,7 @@ float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
     // ---- view, reflectance (IOR from the slider or the refraction map) ----
     float3 eye = -(view[0].xyz * view[0].w + view[1].xyz * view[1].w + view[2].xyz * view[2].w);
     float3 V = normalize(eye - input.worldPos);
+    if (proj[3][3] > 0.5f) V = -normalize(view[2].xyz);
     float  NoV = max(dot(N, V), 1e-3f);
     float  ior = surfA.y;
     if (HasMap(MAP_REFRACTION)) ior = lerp(ior, 1.0f + 1.5f * MapRaw(MAP_REFRACTION, mu), saturate(maps[MAP_REFRACTION].y));

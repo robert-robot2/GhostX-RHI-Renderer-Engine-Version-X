@@ -665,6 +665,9 @@ struct GhostCamera
     GhostVec3   orbitPos = { 0, 0, 0 };           // runtime only, not saved
     bool        orbitValid = false;               // runtime only
     float moveSpeed = 3.5f;   // editor fly speed (units/s)
+    int   ortho = 0;          // 1 = orthographic
+    float orthoSize = 5.0f;   // half of the view height, in units
+    int   orthoView = 0;      // 0 free, 1 front, 2 back, 3 right, 4 left, 5 top, 6 bottom
 };
 
 // ---- Mods: data-driven entity types (the first one is the Sky Sphere) ----

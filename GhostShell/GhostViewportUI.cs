@@ -417,6 +417,21 @@ namespace GhostShell
                 int v = i;
                 Add(dec.DropDownItems, v.ToString(CultureInfo.InvariantCulture), s => s.decimals == v, (ref GhostViewSettings s) => s.decimals = v);
             }
+            ToolStripMenuItem cv = Sub(it, "Camera view  (numpad)");
+            void AddCmd(string text, int cmd)
+            {
+                var m = new ToolStripMenuItem(text);
+                m.Click += (s, e) => GhostEngine.GhostEngine_ViewCommand(cmd);
+                cv.DropDownItems.Add(m);
+            }
+            AddCmd("Front  (Num 1)", 1); AddCmd("Back  (Ctrl+Num 1)", 2);
+            AddCmd("Right  (Num 3)", 3); AddCmd("Left  (Ctrl+Num 3)", 4);
+            AddCmd("Top  (Num 7)", 5); AddCmd("Bottom  (Ctrl+Num 7)", 6);
+            cv.DropDownItems.Add(new ToolStripSeparator());
+            AddCmd("Perspective / Ortho  (Num 5)", 7);
+            AddCmd("Opposite view  (Num 9)", 12);
+            AddCmd("Orbit left / right  (Num 4 / 6)", 8);
+
 
             it.Add(new ToolStripSeparator());
             ToolStripMenuItem aa = Sub(it, "Antialiasing");

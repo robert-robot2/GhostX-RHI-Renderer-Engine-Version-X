@@ -84,6 +84,9 @@ struct GhostCameraInfo
     float distance, heightOffset, minDist, maxDist;
     float minPitchDeg, maxPitchDeg, smoothing;
     float moveSpeed;                      // editor fly speed (units/s)
+    int   ortho;                          // NEW
+    float orthoSize;                      // NEW
+    int   orthoView;                      // NEW  0 free, 1 front, 2 back, 3 right, 4 left, 5 top, 6 bottom
 };
 struct GhostGameplayInfo
 {
@@ -391,7 +394,8 @@ extern "C"
     GHOST_API int  GhostEngine_RemoveEntity(int id);      // returns 1 if removed (0 = refused, e.g. the last camera)
 
     // ---- Cameras ----
-    GHOST_API int  GhostEngine_AddCamera(int mode, int screenX, int screenY);   // mode 0 free, 1 orbit (locks to an object under the drop point)
+    GHOST_API int  GhostEngine_AddCamera(int mode, int screenX, int screenY);   // mode 0 free, 1 orbit, 2 orthographic
+    GHOST_API int  GhostEngine_ViewCommand(int cmd);   // numpad views on the input camera. 1-6 Front Back Right Left Top Bottom, 7 ortho toggle, 8-11 orbit L R U D, 12 opposite, 13/14 zoom in/out
     GHOST_API int  GhostEngine_GetCameraTargetTag(int cameraId, char* buf, int bufSize);
     GHOST_API void GhostEngine_SetCameraTargetTag(int cameraId, const char* utf8Tag);
     GHOST_API int  GhostEngine_GetGameStartCamera();                 // 0 = keep the current main view camera
@@ -735,5 +739,7 @@ extern "C"
 
     GHOST_API int  GhostEngine_GetObjectTimes(GhostObjTimeInfo* out, int maxCount);   // sorted by total ms, descending
     GHOST_API void GhostEngine_GetBucketTimes(float* out, int count);                 // PK_COUNT buckets
+
+
 
 }
